@@ -3533,6 +3533,21 @@ impl HostHeap {
         self.keep(index, None);
     }
 
+    /// Makes slot `index` a null constant buffer view: a table's constant
+    /// slot whose bytes had no scratch memory to go to. A null texture view
+    /// ([`HostHeap::make_null`]) in a constant slot is a mismatch the
+    /// hardware does not survive in general ([`null_for`]).
+    pub(crate) fn make_null_constant(&self, index: u32) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+        // SAFETY: a slot of our heap; a zero location makes a null view.
+        unsafe { host.device.CreateConstantBufferView(Some(&desc), self.at(index)) };
+        self.put(index);
+        self.write_stride(index, 0);
+        self.clear_twin(index);
+        self.keep(index, None);
+    }
+
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
@@ -4025,9 +4040,17 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
+            // Refused while the memory shared with the card is short (no
+            // host copy could be had): null for now, and made again at its
+            // next look rather than left null until the title writes the
+            // slot again.
+            let made = !later && (kept.is_some() || self.sampler || !crate::residency::shared_tight());
+            if !later && !made {
+                self.made.set(index, 0);
+            }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, if made { key } else { 0 });
             drop(held);
             self.unmake_stale(index, stale);
         }

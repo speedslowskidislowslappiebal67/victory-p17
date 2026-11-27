@@ -2118,8 +2118,11 @@ impl State {
                         }
                         continue;
                     }
+                    // No copy or no scratch could be had for it (memory
+                    // refused): a root view left unset is undefined, a
+                    // dropped draw is not.
                     let Some(mut gpu) = root_view(list, address, srv) else {
-                        continue;
+                        return false;
                     };
                     if biased {
                         gpu -= u64::from(self.host_word(
@@ -4661,7 +4664,7 @@ impl State {
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            host.make_null_constant(index);
                             continue;
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
