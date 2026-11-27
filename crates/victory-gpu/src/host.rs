@@ -9251,6 +9251,10 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    /// When the last frame was presented, and the time of each frame since
+    /// the last line (ms), for its 1% low.
+    presented: std::time::Instant,
+    times: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -9265,6 +9269,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            presented: now,
+            times: Vec::new(),
             caption: None,
         }
     }
@@ -9281,6 +9287,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
+        let now = std::time::Instant::now();
+        self.times.push(now.saturating_duration_since(self.presented).as_secs_f32() * 1e3);
+        self.presented = now;
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -9672,6 +9681,17 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // Every frame since the last line, not one second of them: the
+            // slow end a run's measures need (the frame-rate line above is
+            // the last second's mean).
+            let times = std::mem::take(&mut self.times);
+            if let Some(low) = panel::one_percent_low(times.iter().copied()) {
+                tracing::info!(
+                    "frame times over the last {} frames: 1% low {low:.1} fps, longest {:.0} ms",
+                    times.len(),
+                    times.iter().copied().fold(0.0_f32, f32::max)
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
