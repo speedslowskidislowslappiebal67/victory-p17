@@ -128,6 +128,67 @@ pub(crate) fn refresh() {
             tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
         }
     }
+    refresh_shared();
+}
+
+/// Near the ceiling of the PC's memory shared with the card ([`shared_tight`]).
+static SHARED_TIGHT: AtomicBool = AtomicBool::new(false);
+
+/// The margin kept under the budget the system gives this process of the PC's
+/// memory shared with the card: a twelfth of the budget, 512 MiB to 1,536 MiB
+/// (`VICTORY_SHARED_MARGIN_MB=<n>` sets it; 0: no guard). On a PC of 16 GB the
+/// budget is about 7.3 GiB and the system refuses what goes past it: the
+/// out-of-memory spells of 27/11 began there, the commit and the card's own
+/// memory far from their ends.
+fn shared_margin(budget: u64) -> Option<u64> {
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_SHARED_MARGIN_MB").ok().and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    margin_for(set, budget)
+}
+
+fn margin_for(set: Option<u64>, budget: u64) -> Option<u64> {
+    match set {
+        Some(0) => None,
+        Some(mb) => Some(mb * MIB),
+        None => Some((budget / 12).clamp(512 * MIB, 1536 * MIB)),
+    }
+}
+
+/// Near the ceiling: entered with less than the margin left, left 256 MiB
+/// further down.
+fn next_shared_tight(was: bool, budget: u64, used: u64, margin: u64) -> bool {
+    budget != 0 && used.saturating_add(margin + if was { 256 * MIB } else { 0 }) > budget
+}
+
+/// The shared memory's state, with the sweep: logged when it changes.
+fn refresh_shared() {
+    let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) else { return };
+    let Some(margin) = shared_margin(budget) else { return };
+    let was = SHARED_TIGHT.load(Ordering::Relaxed);
+    let tight = next_shared_tight(was, budget, used, margin);
+    if tight != was {
+        SHARED_TIGHT.store(tight, Ordering::Relaxed);
+        tracing::warn!(
+            shared_budget_mib = budget >> 20,
+            shared_used_mib = used >> 20,
+            margin_mib = margin >> 20,
+            tight,
+            "the PC's memory shared with the card: {}",
+            if tight {
+                "near its ceiling, new texture copies and staging wait (VICTORY_SHARED_MARGIN_MB=0: no guard)"
+            } else {
+                "room again"
+            }
+        );
+    }
+}
+
+/// Near the ceiling of the PC's memory shared with the card: new texture
+/// copies and staging wait.
+pub(crate) fn shared_tight() -> bool {
+    SHARED_TIGHT.load(Ordering::Relaxed)
 }
 
 pub(crate) fn headroom() -> Option<u64> {
@@ -175,6 +236,26 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    /// The shared memory's margin: a twelfth of the budget within 512 MiB to
+    /// 1,536 MiB, or what is set; 0 sets no guard. Near the ceiling from the
+    /// margin on, and back 256 MiB further down (this PC: a budget of
+    /// 7,492 MiB, tight past 6,868 MiB, room again at 6,612 MiB).
+    #[test]
+    fn the_shared_guard_keeps_a_margin_with_hysteresis() {
+        assert_eq!(margin_for(None, 7488 * MIB), Some(624 * MIB));
+        assert_eq!(margin_for(None, 4 * GIB), Some(512 * MIB));
+        assert_eq!(margin_for(None, 64 * GIB), Some(1536 * MIB));
+        assert_eq!(margin_for(Some(0), 7492 * MIB), None);
+        assert_eq!(margin_for(Some(800), 7492 * MIB), Some(800 * MIB));
+        let (budget, margin) = (7492 * MIB, 624 * MIB);
+        assert!(!next_shared_tight(false, budget, 6868 * MIB, margin));
+        assert!(next_shared_tight(false, budget, 6869 * MIB, margin));
+        assert!(next_shared_tight(true, budget, 6613 * MIB, margin));
+        assert!(!next_shared_tight(true, budget, 6612 * MIB, margin));
+        // No budget known: never tight.
+        assert!(!next_shared_tight(false, 0, 6 * GIB, margin));
     }
 
     #[test]

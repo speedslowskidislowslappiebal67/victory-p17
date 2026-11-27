@@ -52,7 +52,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         pool.reclaim(tick, limit, true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
-        let staging_limit = if crate::residency::critical_commit() {
+        // (Staging blocks lie in the PC's memory shared with the card: none
+        // kept empty near its ceiling either.)
+        let staging_limit = if crate::residency::critical_commit() || crate::residency::shared_tight() {
             0
         } else if pressure {
             1

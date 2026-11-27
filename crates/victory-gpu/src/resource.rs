@@ -1821,6 +1821,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    // A new copy is staged in the PC's memory shared with the card: none
+    // while that is near its ceiling (`crate::residency::shared_tight`; past
+    // it the system refuses every allocation there, run b3 of 27/11).
+    if crate::residency::shared_tight() {
+        return false;
+    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
