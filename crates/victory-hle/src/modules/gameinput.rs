@@ -412,6 +412,51 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// How many changes of the host's input [`note_input`] still logs.
+static INPUT_NOTES: AtomicU32 = AtomicU32::new(400);
+
+/// The keys held and the host pads' buttons, logged when they change (the
+/// first 400 changes of a run): tells a press that never reached the
+/// stand-in pad from one the title did not take.
+fn note_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) {
+    static LAST: Mutex<(u32, Vec<u8>)> = Mutex::new((0, Vec::new()));
+    if INPUT_NOTES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let buttons = pads.iter().flatten().fold(0, |all, pad| all | pad.buttons);
+    let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    let mut last = lock(&LAST);
+    if last.0 == buttons && last.1 == held {
+        return;
+    }
+    INPUT_NOTES.fetch_sub(1, Ordering::Relaxed);
+    tracing::info!(
+        keys = ?held,
+        host_pads = pads.iter().filter(|p| p.is_some()).count(),
+        pad_buttons = format_args!("{buttons:#x}"),
+        stand_in_buttons = format_args!("{:#x}", fallback(keys).buttons),
+        "host input changed"
+    );
+    *last = (buttons, held);
+}
+
+/// Each new way the title asks for a current reading (kind, device), logged
+/// once, the first 32: which device's reading it got, and its sequence.
+fn note_asked(kind: u32, device: Option<usize>, found: Option<(usize, u64)>) {
+    static ASKED: Mutex<Vec<(u32, Option<usize>)>> = Mutex::new(Vec::new());
+    let mut asked = lock(&ASKED);
+    if asked.len() >= 32 || asked.contains(&(kind, device)) {
+        return;
+    }
+    asked.push((kind, device));
+    tracing::info!(
+        kind = format_args!("{kind:#x}"),
+        ?device,
+        ?found,
+        "the title asks for a current reading this way (first time)"
+    );
+}
+
 // SAFETY: the back pointers are set before the hub is shared and never
 // change; what changes sits behind the mutex or is atomic.
 unsafe impl Send for Hub {}
@@ -477,6 +522,7 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse())
         };
+        note_input(&pads, &keys);
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, mouse);
         self.deliver(events);
     }
@@ -697,6 +743,11 @@ extern "system" fn current_reading(
         device = ?hub.index(device),
         sequence = found.map(|r| r.sequence),
         "current reading"
+    );
+    note_asked(
+        kind,
+        hub.index(device),
+        found.and_then(|r| hub.index(r.device).map(|i| (i, r.sequence))),
     );
     hand(out, found)
 }
