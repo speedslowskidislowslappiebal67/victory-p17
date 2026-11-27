@@ -9829,6 +9829,23 @@ impl Meter {
                     times.iter().copied().fold(0.0_f32, f32::max)
                 );
             }
+            // Every build: why draws were dropped (the frame line's count).
+            let why = crate::draw::DROP_REASONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+            if why.iter().any(|&n| n > 0.0) || dropped > 0.0 {
+                tracing::info!(
+                    "dropped per frame, by reason: no pipeline set {:.1}; host pipeline left out {:.1}, being made                      {:.1}, a shader not translated {:.1}, refused {:.1}; another kind of pipeline {:.1}; bindings                      failed {:.1}; no copy of the index buffer {:.1}; rectangles {:.1}; untold {:.1}",
+                    why[0],
+                    why[1],
+                    why[2],
+                    why[3],
+                    why[4],
+                    why[5],
+                    why[6],
+                    why[7],
+                    why[8],
+                    (dropped - why.iter().sum::<f64>()).max(0.0)
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

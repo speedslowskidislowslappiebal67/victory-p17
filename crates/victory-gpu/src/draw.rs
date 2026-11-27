@@ -1085,6 +1085,20 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Draws, mesh dispatches and dispatches dropped since the frame line, by
+/// reason (every build; the words are a diagnostics build's): 0 no pipeline
+/// set; 1 its host pipeline left out on purpose, 2 being made, 3 a shader of
+/// it that does not translate, 4 refused by the host; 5 another kind of
+/// pipeline; 6 its bindings failed; 7 no host copy of the index buffer;
+/// 8 rectangles not drawn. What [`DROPPED`] counts beyond them has no reason
+/// told.
+pub(crate) static DROP_REASONS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Counts a drop for `reason` ([`DROP_REASONS`]).
+fn drop_for(reason: usize) {
+    DROP_REASONS[reason].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
 fn dropped(pipeline: usize) {
@@ -1775,10 +1789,12 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            drop_for(crate::pipeline::missing_kind(self.pipeline as This));
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            drop_for(5);
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1786,6 +1802,7 @@ impl State {
             once!("a rectangle pipeline drawn with another topology");
         }
         if !self.bind(list, p, false) {
+            drop_for(6);
             return false;
         }
         let l = &list.list;
@@ -1819,6 +1836,7 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                drop_for(7);
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -3694,6 +3712,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(1);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3707,6 +3726,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(crate::pipeline::missing_kind(self.pipeline as This));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3720,6 +3740,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            drop_for(6);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4767,6 +4788,9 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        if ready && !ran {
+            drop_for(8);
+        }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -4961,6 +4985,7 @@ impl State {
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("indexed rectangles not drawn");
+            drop_for(8);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {

@@ -459,6 +459,17 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Why `this` has no host pipeline, as an index of
+/// [`crate::draw::DROP_REASONS`]: 0 no pipeline set, then as
+/// [`make::missing_kind`].
+#[cfg(windows)]
+pub(crate) fn missing_kind(this: This) -> usize {
+    if this.is_null() {
+        return 0;
+    }
+    make::missing_kind(&pipeline(this).host)
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {

@@ -225,6 +225,21 @@ impl Pending {
 /// "being made"; `None` if it has one. (A pipeline left out is never made:
 /// it was counted as "being made" in every frame, some 630 indirect
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
+/// Why `p` has no host pipeline now, as [`crate::draw::DROP_REASONS`]
+/// counts it (every build, without words): 1 left out on purpose, 2 being
+/// made, 3 a shader that does not translate, 4 refused by the host.
+pub(crate) fn missing_kind(p: &Pending) -> usize {
+    if p.left_out.is_some() {
+        return 1;
+    }
+    match p.made.get() {
+        Some(None) if p.shaders.iter().any(|s| matches!(s.translated.get(), Some(None))) => 3,
+        Some(None) => 4,
+        // Being made (or made since the draw asked).
+        _ => 2,
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
