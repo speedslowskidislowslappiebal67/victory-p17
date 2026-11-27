@@ -1533,13 +1533,37 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// Releases of title resources since the start: without a table entry (the
+/// table only read), with one (taken alone), and in all.
+static FORGOTTEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
     #[cfg(windows)]
     WAITING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // Most released resources name no entry (constant buffer views and views
+    // of placed memory are named whole in their records): looked for under
+    // the shared lock first, so that such a release does not take the table
+    // alone and make every draw that reads a slot wait behind it (1.6 s a
+    // second of waiting on this lock in the street of 27/11). An entry made
+    // for the resource meanwhile is as stale as one made just after its
+    // release, as before.
+    let entered = views_read().by_resource.contains_key(&resource);
+    FORGOTTEN[usize::from(entered)].fetch_add(1, Relaxed);
+    if (FORGOTTEN[2].fetch_add(1, Relaxed) + 1).is_multiple_of(20_000) {
+        tracing::info!(
+            without = FORGOTTEN[0].load(Relaxed),
+            with = FORGOTTEN[1].load(Relaxed),
+            "title resources released since the start (VIEWS): without a table entry, the table only read; with one"
+        );
+    }
+    if !entered {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
