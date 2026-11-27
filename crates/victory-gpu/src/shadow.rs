@@ -5531,9 +5531,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     };
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // On a finer grid an ask that may take any window looks for one that
+    // holds its range here too, as below, rather than taking the lock alone
+    // for every draw's vertices, indices and arguments.
+    if !(unsized_ask && tails()) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        let there = if any && fine() && !unsized_ask {
+            let keys = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(keys, address, end).and_then(|key| map.get(&key))
+        } else {
+            map.get(&named)
+        };
+        if let Some(shadow) = there {
             note(shadow);
             return Some(shadow.clone());
         }
