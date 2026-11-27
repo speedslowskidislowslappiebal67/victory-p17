@@ -9454,6 +9454,8 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        // Why they were dropped, over the same frames (said below with the frame times).
+        let why = crate::draw::DROP_REASONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -9830,10 +9832,9 @@ impl Meter {
                 );
             }
             // Every build: why draws were dropped (the frame line's count).
-            let why = crate::draw::DROP_REASONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
             if why.iter().any(|&n| n > 0.0) || dropped > 0.0 {
                 tracing::info!(
-                    "dropped per frame, by reason: no pipeline set {:.1}; host pipeline left out {:.1}, being made                      {:.1}, a shader not translated {:.1}, refused {:.1}; another kind of pipeline {:.1}; bindings                      failed {:.1}; no copy of the index buffer {:.1}; rectangles {:.1}; untold {:.1}",
+                    "dropped per frame, by reason: no pipeline set {:.1}; host pipeline left out {:.1}, being made {:.1}, a shader not translated {:.1}, refused {:.1}; another kind of pipeline {:.1}; bindings failed {:.1}; no copy of the index buffer {:.1}; rectangles {:.1}; untold {:.1}",
                     why[0],
                     why[1],
                     why[2],
