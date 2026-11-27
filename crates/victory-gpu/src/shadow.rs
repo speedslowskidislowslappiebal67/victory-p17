@@ -81,6 +81,13 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// When something other than the pass over the heap last asked for the
+    /// window (a draw's root view, vertex or index buffer, table view;
+    /// `crate::host::moment`; 0: never). `used` does not say it: the pass
+    /// asks for every slot's window at least every 16 passes, so the
+    /// windows of a scene left behind look used for as long as the title
+    /// leaves their slots alone ([`undrawn`]).
+    drawn: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
@@ -3086,10 +3093,10 @@ pub(crate) fn memory() -> [u64; 6] {
 /// windows lie over, each byte once (the rest is memory in more than one
 /// window), and the bytes between the lowest and the highest address ever
 /// asked for in each (the rest was never asked for).
-pub(crate) fn window_census() -> ([[u64; 2]; 6], u64, u64) {
+pub(crate) fn window_census() -> ([[u64; 2]; 8], u64, u64) {
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
     let mut seen = std::collections::HashSet::new();
-    let mut tally = [[0u64; 2]; 6];
+    let mut tally = [[0u64; 2]; 8];
     let mut asked = 0u64;
     let mut add = |i: usize, len: u64| {
         tally[i][0] += 1;
@@ -3118,6 +3125,11 @@ pub(crate) fn window_census() -> ([[u64; 2]; 6], u64, u64) {
         }
         if shadow.unsized_asks.load(Ordering::Relaxed) > 0 {
             add(5, len);
+        }
+        match shadow.drawn.load(Ordering::Relaxed) {
+            0 => add(6, len),
+            at if crate::host::long_ago(at, 30_000, 4) => add(7, len),
+            _ => {}
         }
         let [low, high] = [shadow.asked[0].load(Ordering::Relaxed), shadow.asked[1].load(Ordering::Relaxed)];
         if high > low {
@@ -3237,6 +3249,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            drawn: AtomicU64::new(0),
             written: Default::default(),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -5582,6 +5595,19 @@ pub(crate) fn speculative<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+/// Whether `shadow` is a window that no draw asked for in `ms` (and four
+/// frames); one never drawn counts only with `never` (a window the title's
+/// shaders read only by picking its slot by index is never drawn).
+pub(crate) fn undrawn(shadow: &Shadow, ms: u64, never: bool) -> bool {
+    if !shadow.window {
+        return false;
+    }
+    match shadow.drawn.load(Ordering::Relaxed) {
+        0 => never,
+        at => crate::host::long_ago(at, ms, 4),
+    }
+}
+
 /// Whether new windows are refused near the ceiling of the shared memory
 /// (on unless `VICTORY_WINDOW_CAP=0`).
 fn capped() -> bool {
@@ -5598,6 +5624,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let now = crate::host::moment();
         if shadow.used.load(Ordering::Relaxed) != now {
             shadow.used.store(now, Ordering::Relaxed);
+        }
+        if !SPECULATIVE.get() && shadow.drawn.load(Ordering::Relaxed) != now {
+            shadow.drawn.store(now, Ordering::Relaxed);
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);

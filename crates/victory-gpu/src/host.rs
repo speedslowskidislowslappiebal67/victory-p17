@@ -504,7 +504,8 @@ fn memory_line(now: u64) {
         commit >> 20,
     );
     let (held, cover, asked) = crate::shadow::window_census();
-    let [alone, others, quiet, old, running, rootless] = held.map(|[n, bytes]| format!("{n} ({} MB)", bytes >> 20));
+    let [alone, others, quiet, old, running, rootless, never, undrawn] =
+        held.map(|[n, bytes]| format!("{n} ({} MB)", bytes >> 20));
     tracing::info!(
         "memory, windows: held by the map alone {alone}; held by more (slots, lists, root views) {others}, of them \
          named by no ask for 10 s {quiet}, for 60 s {old}; in a running submission {running}; taken by asks without a \
@@ -512,6 +513,12 @@ fn memory_line(now: u64) {
          {} MB",
         cover >> 20,
         asked >> 20,
+    );
+    let evicted = crate::draw::EVICTED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::info!(
+        "memory, windows and draws: never asked for by a draw {never}; not by one for 30 s {undrawn}; let go near the ceiling since the start: {} slots made null, {} windows",
+        evicted[0],
+        evicted[1]
     );
     let refused = crate::shadow::WINDOWS_REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed));
     if refused.iter().any(|&n| n > 0) {
