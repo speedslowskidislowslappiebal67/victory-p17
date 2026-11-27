@@ -1288,10 +1288,18 @@ pub(crate) fn tick() {
         }
         Err(started) => started,
     };
+    // After those two, with `VICTORY_INPLACE_CENSUS_S`, one every so many
+    // seconds (0, the default: none): what the windows lie over when they
+    // grow (runs c2-c4 of 27/11: 5 GB at the store transition, 8 minutes
+    // in, long after the second census).
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE_CENSUS_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1000
+    });
     let due = match DONE.load(Ordering::Relaxed) {
         0 => now >= started + 30_000,
         1 => now >= started + 150_000,
-        _ => false,
+        n => every > 0 && now >= started + 150_000 + (n - 1) * every,
     };
     if due {
         let which = DONE.fetch_add(1, Ordering::Relaxed);
