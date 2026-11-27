@@ -126,6 +126,33 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     None
 }
 
+/// One-off passes of a character's set-up (GTA VI 1.0.2.1), run in the frame
+/// the character is loaded and not again: the blendshape mapping that the
+/// blendshape passes of [`scene_input`] read in every later frame, and the
+/// copy, dilation, mips and BC compression of its baked decoration textures.
+/// On a cold cache the mapping's pipeline was asked for at that frame and
+/// queued behind the world's first thousand: 120.8 s late in one run, 0.56 s
+/// in another (budget 0.5 s); its dispatch was dropped and the faces of the
+/// characters loaded then had no skin (eyes, teeth and hair only) until they
+/// were loaded again.
+const CHARACTER_SET_UP: [&str; 15] = [
+    "61e54e90adccaf6a", // CS_ComputeBlendshapeMappings
+    "dc33a831d92addd1", // CS_DecorationCopy
+    "6c4160eab4a573bb", // CS_DecorationDilate
+    "e11233923e92d901", // CS_Texture2DMipmap1_RGBA
+    "b68f0931f1f47e61", // CS_Texture2DMipmap2_RGBA
+    "88994c3496045f51", // CS_Texture2DMipmap3_RGBA
+    "13dfdd3b1136e407", // CS_Texture2DMipmap4_RGBA
+    "cedbff472d562f54", // CS_Texture2DMipmap1_RG
+    "ad3385fef83fdf3c", // CS_Texture2DMipmap3_RG
+    "754e38ca2378a43e", // CS_Texture2DMipmap4_RG
+    "4e296b1885c37b29", // CS_CompressBC1Mip0
+    "542cf11d9113c8ad", // CS_CompressBC1Mip0Fast
+    "95988cc1e16f1d89", // CS_CompressBC3Mip0
+    "ba2ea928faffd2b0", // CS_CompressBC7Mip0
+    "a2fbd6dd5d791513", // CS_CompressBC5Mip0
+];
+
 /// Confirmed first-scene producers. Prepare these at creation even on a cold
 /// launch so cutscene lighting, tiling, and bakes never miss their first frame.
 fn scene_input(shaders: &[Arc<Shader>]) -> bool {
@@ -139,6 +166,7 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
                 | "2cc4c197ee29e291"
                 | "369cbe906ea72764"
         ) || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            || CHARACTER_SET_UP.contains(&s.hash.as_str())
     })
 }
 
@@ -628,6 +656,28 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A character's one-off set-up passes are made from their creation on,
+    /// as the blendshape passes that read the mapping in every frame are.
+    #[test]
+    fn character_set_up_passes_are_scene_input() {
+        let compute = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: Vec::new(),
+                #[cfg(windows)]
+                ambient: None,
+                #[cfg(windows)]
+                translated: std::sync::OnceLock::new(),
+            })
+        };
+        for hash in CHARACTER_SET_UP.iter().chain(&["970c4fbb3b017c0e"]) {
+            assert!(scene_input(&[compute(hash)]), "{hash}");
+        }
+        assert!(!scene_input(&[compute("0123456789abcdef")]));
+        assert!(!scene_input(&[]));
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
