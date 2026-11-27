@@ -513,6 +513,16 @@ fn memory_line(now: u64) {
         cover >> 20,
         asked >> 20,
     );
+    let refused = crate::shadow::WINDOWS_REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    if refused.iter().any(|&n| n > 0) {
+        tracing::info!(
+            pass = refused[0],
+            draws = refused[1],
+            "memory, windows refused near the ceiling of the shared memory since the start: {} asked for by the pass over the heap, {} by draws and the rest",
+            refused[0],
+            refused[1]
+        );
+    }
 }
 
 /// Refused allocations of the PC's memory the card uses, by kind (upload,

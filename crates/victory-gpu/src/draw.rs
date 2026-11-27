@@ -1218,8 +1218,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     }
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
-    let look = |index: u32| {
+    // an unordered view. (Asks no draw has made yet: near the ceiling of the
+    // shared memory their windows are refused first, `crate::shadow::loose`.)
+    let look = |index: u32| crate::shadow::speculative(|| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
@@ -1234,7 +1235,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
-    };
+    });
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();

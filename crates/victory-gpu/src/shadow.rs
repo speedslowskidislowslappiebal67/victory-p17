@@ -5560,6 +5560,35 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+thread_local! {
+    /// This thread asks for windows for the pass over the heap's buffer
+    /// views ([`speculative`]).
+    static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Windows not made near the ceiling of the PC's memory shared with the
+/// card, since the start: [0] asked for by the pass over the heap, [1] by
+/// draws and the rest (`VICTORY_WINDOW_CAP=0`: no cap).
+pub(crate) static WINDOWS_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `f` asks for windows for slots of the heap that no draw has read through
+/// a table yet (`draw::heap_buffer_pass`): near the ceiling of the shared
+/// memory, those are refused first ([`loose`]); the slot reads nothing
+/// until there is room (`HostHeap::mirror` makes it again).
+pub(crate) fn speculative<T>(f: impl FnOnce() -> T) -> T {
+    SPECULATIVE.set(true);
+    let r = f();
+    SPECULATIVE.set(false);
+    r
+}
+
+/// Whether new windows are refused near the ceiling of the shared memory
+/// (on unless `VICTORY_WINDOW_CAP=0`).
+fn capped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CAP").is_none_or(|v| v != "0"))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
@@ -5613,6 +5642,17 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    // Near the ceiling of the shared memory no new window is made: the
+    // pass's asks are refused first, then all of them
+    // (`crate::residency::shared_full`). A refused ask gets nothing: its
+    // slot reads a null view, its draw is dropped.
+    if capped() {
+        let pass = SPECULATIVE.get();
+        if crate::residency::shared_full() || (pass && crate::residency::shared_tight()) {
+            WINDOWS_REFUSED[usize::from(!pass)].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.

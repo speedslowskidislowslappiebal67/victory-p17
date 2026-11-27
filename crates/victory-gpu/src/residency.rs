@@ -150,6 +150,9 @@ pub(crate) fn refresh() {
 /// Near the ceiling of the PC's memory shared with the card ([`shared_tight`]).
 static SHARED_TIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Half the margin left ([`shared_full`]).
+static SHARED_FULL: AtomicBool = AtomicBool::new(false);
+
 /// The margin kept under the budget the system gives this process of the PC's
 /// memory shared with the card: a twelfth of the budget, 512 MiB to 1,536 MiB
 /// (`VICTORY_SHARED_MARGIN_MB=<n>` sets it; 0: no guard). On a PC of 16 GB the
@@ -184,6 +187,7 @@ fn refresh_shared() {
     let Some(margin) = shared_margin(budget) else { return };
     let was = SHARED_TIGHT.load(Ordering::Relaxed);
     let tight = next_shared_tight(was, budget, used, margin);
+    SHARED_FULL.store(budget != 0 && used.saturating_add(margin / 2) > budget, Ordering::Relaxed);
     if tight != was {
         SHARED_TIGHT.store(tight, Ordering::Relaxed);
         tracing::warn!(
@@ -206,6 +210,16 @@ fn refresh_shared() {
 /// staging wait.
 pub(crate) fn shared_tight() -> bool {
     SHARED_TIGHT.load(Ordering::Relaxed) || starved()
+}
+
+/// Half the margin under the ceiling of the PC's memory shared with the
+/// card is left, or an allocation there just failed: no new window of title
+/// memory is made at all (`crate::shadow::loose`), so that what is left goes
+/// to what a list cannot run without (its scratch, the fetch of what
+/// shaders wrote, read-backs). Past the ceiling the system refuses those,
+/// and the runs of 27/11 ended on one of them each time (c2 to c6).
+pub(crate) fn shared_full() -> bool {
+    SHARED_FULL.load(Ordering::Relaxed) || starved()
 }
 
 pub(crate) fn headroom() -> Option<u64> {
