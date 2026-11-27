@@ -2161,6 +2161,53 @@ fn trim_spare_chunks() {
     drop(freed);
 }
 
+/// Host lists reset after a refusal for want of memory ([`reset_after_room`])
+/// since the start, and when that was last said (ms).
+static RESETS_AFTER_ROOM: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A host list's reset refused for want of memory (the PC's memory shared
+/// with the card full: run c2 of 27/11 ended on this, 94 s into a spell of
+/// refused allocations): the spare list chunks are given back and the
+/// reset is tried again every 25 ms for up to 5 s, while the sweep lets
+/// idle copies go ([`crate::residency::starved`]). Whether it then reset;
+/// for any other error, at once no.
+fn reset_after_room(first: &windows::core::Error, reset: impl Fn() -> windows::core::Result<()>) -> bool {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    if first.code() != E_OUTOFMEMORY {
+        return false;
+    }
+    let started = std::time::Instant::now();
+    let mut tries = 0u32;
+    loop {
+        crate::residency::allocation_error(first);
+        trim_spare_chunks();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        tries += 1;
+        match reset() {
+            Ok(()) => {
+                let n = RESETS_AFTER_ROOM[0].fetch_add(1, Ordering::Relaxed) + 1;
+                let now = coarse_ms();
+                let last = RESETS_AFTER_ROOM[1].load(Ordering::Relaxed);
+                if now >= last.saturating_add(1000)
+                    && RESETS_AFTER_ROOM[1]
+                        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        tries,
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        since_start = n,
+                        "a host command list reset once room was made, after its memory was refused (the run went on)"
+                    );
+                }
+                return true;
+            }
+            Err(e) if e.code() == E_OUTOFMEMORY && started.elapsed() < std::time::Duration::from_secs(5) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
@@ -6673,13 +6720,16 @@ impl HostList {
         if left_open {
             FRESH_OPEN[1].fetch_add(1, Ordering::Relaxed);
         } else {
-            // SAFETY: the list is not executing.
-            let reset = unsafe {
+            // SAFETY: the list is not executing (and after a refused reset
+            // it is closed, so both may be reset again).
+            let reset = || unsafe {
                 self.allocator
                     .Reset()
                     .and_then(|()| self.list.Reset(&self.allocator, None))
             };
-            if let Err(e) = reset {
+            if let Err(e) = reset()
+                && !reset_after_room(&e, reset)
+            {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
         }
