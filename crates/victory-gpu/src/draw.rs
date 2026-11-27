@@ -726,9 +726,11 @@ pub(crate) struct BufferSweep {
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
     /// Slots whose window was let go ([`evict_windows`]), with the record
-    /// they were made from: not looked at again while they hold it and are
-    /// null (a draw that reads one through a table makes it again).
-    evicted: std::collections::HashMap<u32, u64>,
+    /// they were made from and whether no draw ever read the window: not
+    /// looked at again while they hold it and are null (a draw that reads
+    /// one through a table makes it again; those of windows never drawn
+    /// are looked at again once there is room, [`crate::residency::shared_short`]).
+    evicted: std::collections::HashMap<u32, (u64, bool)>,
 }
 
 impl Default for BufferSweep {
@@ -737,63 +739,75 @@ impl Default for BufferSweep {
     }
 }
 
-/// `VICTORY_WINDOW_EVICT`: near the ceiling of the shared memory the pass
-/// over the heap lets go of the windows that its slots alone keep and that
-/// no draw read for `VICTORY_WINDOW_EVICT_S` seconds (20): 1 (the default)
-/// those a draw read once, 2 those never drawn too (read only by shaders
-/// that pick their slot by index, if at all), 0 none.
+/// `VICTORY_WINDOW_EVICT`: the pass over the heap lets go of the windows
+/// that its slots alone keep and that no draw read for a while: 1 (the
+/// default) those a draw read once, and those no draw ever read (read only
+/// by shaders that pick their slot by index, if at all) within half the
+/// margin of the ceiling ([`crate::residency::shared_full`]); 2 those never
+/// drawn from the margin on; 0 none.
 fn evict_policy() -> u32 {
     static SET: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *SET.get_or_init(|| std::env::var("VICTORY_WINDOW_EVICT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
-fn evict_ms() -> u64 {
-    static SET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *SET.get_or_init(|| {
-        std::env::var("VICTORY_WINDOW_EVICT_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(20) * 1000
-    })
+/// How long a window a draw read once must have gone undrawn to be let go:
+/// near the ceiling `VICTORY_WINDOW_EVICT_S` (5 s; [`crate::residency::shared_tight`]),
+/// with less than two margins left `VICTORY_WINDOW_EVICT_IDLE_S` (60 s).
+fn evict_ms(tight: bool) -> u64 {
+    static SET: std::sync::OnceLock<[u64; 2]> = std::sync::OnceLock::new();
+    let s = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(or) * 1000;
+    SET.get_or_init(|| [s("VICTORY_WINDOW_EVICT_IDLE_S", 60), s("VICTORY_WINDOW_EVICT_S", 5)])[usize::from(tight)]
 }
 
-/// Slots made null and windows let go so by [`evict_windows`], since the start.
-pub(crate) static EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the start, by [`evict_windows`]: slots made null, windows let go,
+/// and of those windows the ones no draw ever read.
+pub(crate) static EVICTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Near the ceiling of the PC's memory shared with the card (at most once a
-/// second): the slots of the heap whose window no draw read for a while are
-/// made null and forgotten, so that nothing but the table of windows holds
-/// those windows, and `crate::shadow::let_go_idle` lets them go. The
+/// With less than two margins left under the ceiling of the PC's memory
+/// shared with the card (every 5 s; every second near the ceiling): the
+/// slots of the heap whose window no draw read for a while ([`evict_ms`])
+/// are made null and forgotten, so that nothing but the table of windows
+/// holds those windows, and `crate::shadow::let_go_idle` lets them go.
+/// Within half the margin, also those of windows no draw ever read. The
 /// windows of a scene left behind otherwise stay as long as the title
 /// leaves their slots alone (runs c2 to c7: 1.3 to 2.1 GB more at the
-/// prison's end, the ceiling reached).
+/// prison's end, the ceiling reached), and a scene that loads then has no
+/// room for its draws (run c9: 2.6 GB more in 30 s at the shop's robbery).
 fn evict_windows(
     host: &crate::descriptor::host::HostHeap,
     ranges: &mut HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
-    evicted: &mut std::collections::HashMap<u32, u64>,
+    evicted: &mut std::collections::HashMap<u32, (u64, bool)>,
 ) {
     let policy = evict_policy();
-    if policy == 0 || !crate::residency::shared_tight() {
+    if policy == 0 || !crate::residency::shared_short() {
         return;
     }
+    let tight = crate::residency::shared_tight();
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::coarse_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000 || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+    let every = if tight { 1000 } else { 5000 };
+    if now < last + every || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    let ms = evict_ms();
-    let mut gone: std::collections::HashSet<usize> = Default::default();
+    let ms = evict_ms(tight);
+    let never = crate::residency::shared_full() || (policy >= 2 && tight);
+    let mut gone: std::collections::HashMap<usize, bool> = Default::default();
     for (index, range) in ranges.0.iter_mut().enumerate() {
         let Some((shadow, _, _)) = range else { continue };
-        if !crate::shadow::undrawn(shadow, ms, policy >= 2) {
+        if !crate::shadow::undrawn(shadow, ms, never) {
             continue;
         }
-        gone.insert(std::sync::Arc::as_ptr(shadow) as usize);
+        let undrawn = crate::shadow::never_drawn(shadow);
+        gone.insert(std::sync::Arc::as_ptr(shadow) as usize, undrawn);
         if let Some(key) = host.evict(index as u32) {
-            evicted.insert(index as u32, key);
+            evicted.insert(index as u32, (key, undrawn));
             EVICTED[0].fetch_add(1, Ordering::Relaxed);
         }
         *range = None;
     }
     EVICTED[1].fetch_add(gone.len() as u64, Ordering::Relaxed);
+    EVICTED[2].fetch_add(gone.values().filter(|&&undrawn| undrawn).count() as u64, Ordering::Relaxed);
 }
 
 impl<T> HeapRanges<T> {
@@ -1290,7 +1304,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         // Its window let go near the ceiling, and neither written again nor
         // made again by a draw since: nothing to look at.
-        if let Some(&key) = evicted.get(&index)
+        if let Some(&(key, _)) = evicted.get(&index)
             && host.shows_none(index)
             && heap.handle(index).map(crate::descriptor::host::record_key) == Some(key)
         {
@@ -1338,9 +1352,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         ranges.set(index, range);
     }
     // Slots made again (by a draw, or from a newer record) are looked at as
-    // any other.
+    // any other; with room again, so are those of windows no draw ever read
+    // (a shader may pick them by index: they were let go only within half
+    // the margin of the ceiling).
     if !evicted.is_empty() {
-        evicted.retain(|&index, _| host.shows_none(index));
+        let room = !crate::residency::shared_short();
+        evicted.retain(|&index, &mut (_, undrawn)| host.shows_none(index) && !(room && undrawn));
     }
     evict_windows(host, ranges, evicted);
     if crate::picked::on() {

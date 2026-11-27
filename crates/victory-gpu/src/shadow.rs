@@ -5608,11 +5608,24 @@ pub(crate) fn undrawn(shadow: &Shadow, ms: u64, never: bool) -> bool {
     }
 }
 
-/// Whether new windows are refused near the ceiling of the shared memory
-/// (on unless `VICTORY_WINDOW_CAP=0`).
-fn capped() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_CAP").is_none_or(|v| v != "0"))
+/// Whether `shadow` is a window no draw ever asked for.
+pub(crate) fn never_drawn(shadow: &Shadow) -> bool {
+    shadow.window && shadow.drawn.load(Ordering::Relaxed) == 0
+}
+
+/// Which new windows are refused near the ceiling of the shared memory
+/// (`VICTORY_WINDOW_CAP`): 0 none; 1, the default, those the pass over the
+/// heap asks for within the margin, and every one for 3 s after the system
+/// refused an allocation there; 2 those of draws too within half the
+/// margin (as from 27/11 22:37 to E19: the draws so refused were dropped,
+/// whole bodies of characters went missing at the shop's robbery, run c9).
+fn cap() -> u8 {
+    static SET: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *SET.get_or_init(|| match std::env::var("VICTORY_WINDOW_CAP").as_deref() {
+        Ok("0") => 0,
+        Ok("2") => 2,
+        _ => 1,
+    })
 }
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
@@ -5672,16 +5685,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         note(shadow);
         return Some(shadow.clone());
     }
-    // Near the ceiling of the shared memory no new window is made: the
-    // pass's asks are refused first, then all of them
-    // (`crate::residency::shared_full`). A refused ask gets nothing: its
-    // slot reads a null view, its draw is dropped.
-    if capped() {
-        let pass = SPECULATIVE.get();
-        if crate::residency::shared_full() || (pass && crate::residency::shared_tight()) {
-            WINDOWS_REFUSED[usize::from(!pass)].fetch_add(1, Ordering::Relaxed);
-            return None;
-        }
+    // Near the ceiling of the shared memory the pass's asks are refused (a
+    // slot that no draw read keeps a null view), and a draw's only for the
+    // seconds after the system refused an allocation there: a draw dropped
+    // is a body missing, and the room is made by letting go of the windows
+    // of a scene left behind (`draw::evict_windows`) instead.
+    let refused = match cap() {
+        0 => false,
+        1 if !SPECULATIVE.get() => crate::residency::starved(),
+        2 if !SPECULATIVE.get() => crate::residency::shared_full(),
+        _ => crate::residency::shared_tight(),
+    };
+    if refused {
+        WINDOWS_REFUSED[usize::from(!SPECULATIVE.get())].fetch_add(1, Ordering::Relaxed);
+        return None;
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
