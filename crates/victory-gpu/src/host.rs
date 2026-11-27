@@ -380,9 +380,14 @@ pub(crate) fn keep_freed() -> bool {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes ([`keep_freed`]).
+/// when free physical RAM is low. Never returns less than 2,000 ms, but
+/// for the seconds after an allocation of the PC's memory the card uses
+/// failed ([`crate::residency::starved`]): then 1,000 ms (and still four
+/// frames, `long_ago`). With plenty of it five minutes ([`keep_freed`]).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    if crate::residency::starved() {
+        return 1_000;
+    }
     let effective = match (avail_phys, crate::residency::headroom()) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
@@ -452,7 +457,9 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    // While allocations there fail, the spare chunks are what lists can
+    // still use: kept.
+    if crate::residency::pressured() && !crate::residency::starved() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -496,6 +503,25 @@ fn memory_line(now: u64) {
         free >> 20,
         commit >> 20,
     );
+}
+
+/// Refused allocations of the PC's memory the card uses, by kind (upload,
+/// shared, read-back): how many since the kind's last line, and when that
+/// line was (ms). During an out-of-memory spell they come by the thousand
+/// a second (169,088 lines in run b3 of 27/11, 23,332 in ten seconds in
+/// c2): a line a second says them.
+static REFUSED: [[std::sync::atomic::AtomicU64; 2]; 3] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 3];
+
+/// Counts a refused allocation of `kind`; `Some(n)` when its line is due,
+/// with the `n` refused since the last one (this one included).
+fn refusals(kind: usize) -> Option<u64> {
+    let [count, last] = &REFUSED[kind];
+    count.fetch_add(1, Ordering::Relaxed);
+    let now = coarse_ms();
+    let at = last.load(Ordering::Relaxed);
+    (now >= at.saturating_add(1000) && last.compare_exchange(at, now, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+        .then(|| count.swap(0, Ordering::Relaxed))
 }
 
 /// Free physical RAM and commit left, in bytes (`GlobalMemoryStatusEx`).
@@ -9189,7 +9215,10 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(e) => {
-                tracing::warn!(error = %e, size, "no read-back buffer");
+                crate::residency::allocation_error(&e);
+                if let Some(refused) = refusals(2) {
+                    tracing::warn!(error = %e, size, refused, "no read-back buffer");
+                }
                 None
             }
         }
@@ -9244,7 +9273,9 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 crate::residency::allocation_error(&e);
-                tracing::warn!(error = %e, size, "no upload buffer");
+                if let Some(refused) = refusals(0) {
+                    tracing::warn!(error = %e, size, refused, "no upload buffer");
+                }
                 None
             }
         }
@@ -10379,7 +10410,10 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
-                tracing::warn!(error = %e, size, "no shared buffer");
+                crate::residency::allocation_error(&e);
+                if let Some(refused) = refusals(1) {
+                    tracing::warn!(error = %e, size, refused, "no shared buffer");
+                }
                 None
             }
         }

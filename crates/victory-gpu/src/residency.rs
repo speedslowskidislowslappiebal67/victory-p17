@@ -19,11 +19,27 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+/// When an allocation of the PC's memory the card uses last failed (ms; 0:
+/// never).
+static STARVED_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
-        RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
+        let now = crate::host::coarse_ms();
+        RETRY_UPLOAD_AT.fetch_max(now.saturating_add(500), Ordering::Relaxed);
+        STARVED_AT.store(now.max(1), Ordering::Relaxed);
     }
+}
+
+/// An allocation of the PC's memory the card uses (upload, shared,
+/// read-back) failed in the last 3 s: the spare list chunks are what lists
+/// can still use, and idle copies go sooner.
+pub(crate) fn starved() -> bool {
+    starved_at(STARVED_AT.load(Ordering::Relaxed), crate::host::coarse_ms())
+}
+
+fn starved_at(at: u64, now: u64) -> bool {
+    at != 0 && now < at.saturating_add(3_000)
 }
 
 thread_local! {
@@ -185,10 +201,11 @@ fn refresh_shared() {
     }
 }
 
-/// Near the ceiling of the PC's memory shared with the card: new texture
-/// copies and staging wait.
+/// Near the ceiling of the PC's memory shared with the card, or an
+/// allocation there just failed ([`starved`]): new texture copies and
+/// staging wait.
 pub(crate) fn shared_tight() -> bool {
-    SHARED_TIGHT.load(Ordering::Relaxed)
+    SHARED_TIGHT.load(Ordering::Relaxed) || starved()
 }
 
 pub(crate) fn headroom() -> Option<u64> {
@@ -236,6 +253,15 @@ mod tests {
             assert_eq!(has_upload_reserve(commit, false), lookahead);
             assert_eq!(has_growth_reserve(commit, false), growth);
         }
+    }
+
+    /// An allocation failure starves for 3 s; never failing, never.
+    #[test]
+    fn starved_for_three_seconds_after_a_failure() {
+        assert!(!starved_at(0, 10_000));
+        assert!(starved_at(10_000, 10_000));
+        assert!(starved_at(10_000, 12_999));
+        assert!(!starved_at(10_000, 13_000));
     }
 
     /// The shared memory's margin: a twelfth of the budget within 512 MiB to
