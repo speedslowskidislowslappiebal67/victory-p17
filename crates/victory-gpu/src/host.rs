@@ -460,6 +460,52 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    memory_line(now);
+}
+
+/// Every 30 s, in every build: where the PC's memory shared with the card
+/// goes (on a PC of 16 GB the out-of-memory spells of 27/11 began when it
+/// was full, the commit and the card's own memory far from their ends).
+fn memory_line(now: u64) {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now < last + 30_000
+        || LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some(host) = host() else { return };
+    let [card_budget, card_used, shared_budget, shared_used] = host.video_memory().unwrap_or_default().map(|b| b >> 20);
+    let [copies, copy_bytes, windows, window_bytes, _, _] = crate::shadow::memory();
+    let [texture_mb, staging_mb] = crate::pool::memory();
+    let alive = |i: usize| ALIVE[i].load(Ordering::Relaxed);
+    let (free, commit) = ram_and_commit().unwrap_or_default();
+    tracing::info!(
+        "memory: card {card_used}/{card_budget} MB, shared {shared_used}/{shared_budget} MB; host copies {copies} \
+         ({} MB), of them windows {windows} ({} MB); texture blocks {texture_mb} MB, staging blocks {staging_mb} MB; \
+         scratch {} chunks {} MB ({} MB spare); other list uploads {} ({} MB); free RAM {} MB, commit free {} MB",
+        copy_bytes >> 20,
+        window_bytes >> 20,
+        alive(1),
+        alive(2) >> 20,
+        alive(4) >> 20,
+        alive(6),
+        alive(7) >> 20,
+        free >> 20,
+        commit >> 20,
+    );
+}
+
+/// Free physical RAM and commit left, in bytes (`GlobalMemoryStatusEx`).
+fn ram_and_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPhys, m.ullAvailPageFile))
 }
 
 /// The number of the newest submission begun, and of the newest of which all
