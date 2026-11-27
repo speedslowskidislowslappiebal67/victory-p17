@@ -503,6 +503,16 @@ fn memory_line(now: u64) {
         free >> 20,
         commit >> 20,
     );
+    let (held, cover, asked) = crate::shadow::window_census();
+    let [alone, others, quiet, old, running, rootless] = held.map(|[n, bytes]| format!("{n} ({} MB)", bytes >> 20));
+    tracing::info!(
+        "memory, windows: held by the map alone {alone}; held by more (slots, lists, root views) {others}, of them \
+         named by no ask for 10 s {quiet}, for 60 s {old}; in a running submission {running}; taken by asks without a \
+         length {rootless}; title memory under them, each byte once, {} MB; asked for, lowest to highest address in each, \
+         {} MB",
+        cover >> 20,
+        asked >> 20,
+    );
 }
 
 /// Refused allocations of the PC's memory the card uses, by kind (upload,

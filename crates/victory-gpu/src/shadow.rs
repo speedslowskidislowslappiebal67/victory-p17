@@ -3077,6 +3077,56 @@ pub(crate) fn memory() -> [u64; 6] {
     ]
 }
 
+/// For the memory line (every build): the windows alive by what holds
+/// them and how long ago an ask last named them, as (count, bytes): held
+/// by the map alone (let go once idle); held by something else as well
+/// (a descriptor slot, a list, a root view), of them named by no ask for
+/// 10 s and for 60 s; in a submission still running; taken by asks
+/// without a length (root views). Then the bytes of title memory the
+/// windows lie over, each byte once (the rest is memory in more than one
+/// window), and the bytes between the lowest and the highest address ever
+/// asked for in each (the rest was never asked for).
+pub(crate) fn window_census() -> ([[u64; 2]; 6], u64, u64) {
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    let mut seen = std::collections::HashSet::new();
+    let mut tally = [[0u64; 2]; 6];
+    let mut asked = 0u64;
+    let mut add = |i: usize, len: u64| {
+        tally[i][0] += 1;
+        tally[i][1] += len;
+    };
+    for shadow in loose.values() {
+        if !seen.insert(Arc::as_ptr(shadow) as usize) {
+            continue;
+        }
+        let len = shadow.len;
+        // (The map holds one; asks may take more meanwhile: a count.)
+        if Arc::strong_count(shadow) == 1 {
+            add(0, len);
+        } else {
+            add(1, len);
+            let used = shadow.used.load(Ordering::Relaxed);
+            if crate::host::long_ago(used, 10_000, 4) {
+                add(2, len);
+            }
+            if crate::host::long_ago(used, 60_000, 4) {
+                add(3, len);
+            }
+        }
+        if crate::host::references(&shadow.buffer) > 1 {
+            add(4, len);
+        }
+        if shadow.unsized_asks.load(Ordering::Relaxed) > 0 {
+            add(5, len);
+        }
+        let [low, high] = [shadow.asked[0].load(Ordering::Relaxed), shadow.asked[1].load(Ordering::Relaxed)];
+        if high > low {
+            asked += high - low;
+        }
+    }
+    (tally, cover(loose.keys().copied()), asked)
+}
+
 // SAFETY: D3D12 resources are free-threaded; `data` is a persistent mapping
 // written only on the submitting thread.
 unsafe impl Send for Shadow {}
