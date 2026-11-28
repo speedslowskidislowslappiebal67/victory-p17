@@ -20,6 +20,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -44,6 +45,46 @@ fn gain() -> f32 {
     *GAIN_SET.get_or_init(|| {
         std::env::var("VICTORY_DSP_GAIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(GAIN)
     })
+}
+
+/// What the DSP did, logged once a minute ([`report`]): streams activated
+/// since the start whose output is computed, and those whose output stays
+/// silence (other kinds, stereo, other block sizes, or `VICTORY_DSP_CONVOLVE=0`);
+/// blocks computed and the time spent on them, blocks left silent. Tells
+/// whether a scene's sound goes through the DSP at all, and what the
+/// convolutions cost the title's audio thread, which waits for them.
+static STREAMS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static BLOCKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static NANOS: AtomicU64 = AtomicU64::new(0);
+static LONGEST: AtomicU64 = AtomicU64::new(0);
+static NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
+
+fn since_start_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Once a minute, from the submissions: the counts above, then from zero.
+fn report() {
+    let now = since_start_ms();
+    let next = NEXT_REPORT.load(Ordering::Relaxed);
+    if now < next || NEXT_REPORT.compare_exchange(next, now + 60_000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let blocks = [BLOCKS[0].swap(0, Ordering::Relaxed), BLOCKS[1].swap(0, Ordering::Relaxed)];
+    let (nanos, longest) = (NANOS.swap(0, Ordering::Relaxed), LONGEST.swap(0, Ordering::Relaxed));
+    if next == 0 {
+        return;
+    }
+    tracing::info!(
+        streams_computed = STREAMS[0].load(Ordering::Relaxed),
+        streams_silent = STREAMS[1].load(Ordering::Relaxed),
+        blocks_computed = blocks[0],
+        blocks_silent = blocks[1],
+        cpu_ms = nanos / 1_000_000,
+        longest_block_us = longest / 1_000,
+        "audio DSP in the last minute (streams: activated since the start)"
+    );
 }
 
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
@@ -179,6 +220,7 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
+    STREAMS[usize::from(convolver.is_none())].fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
         kind,
         options,
@@ -247,11 +289,18 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
+        let started = std::time::Instant::now();
         convolver.process(input, output, command.gains[0] * gain());
+        let nanos = started.elapsed().as_nanos() as u64;
+        NANOS.fetch_add(nanos, Ordering::Relaxed);
+        LONGEST.fetch_max(nanos, Ordering::Relaxed);
+        BLOCKS[0].fetch_add(1, Ordering::Relaxed);
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        BLOCKS[1].fetch_add(1, Ordering::Relaxed);
     }
+    report();
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
     // SAFETY: the status block is read by title code on other threads.
