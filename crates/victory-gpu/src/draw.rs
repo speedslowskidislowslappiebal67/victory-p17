@@ -751,9 +751,11 @@ impl Default for BufferSweep {
 }
 
 /// E29, `VICTORY_EVICTED_BACK` (1, the default): once there is room under
-/// the ceiling of the shared memory again, the slots whose window was let
-/// go are looked at again whether a draw ever read that window or not; 0:
-/// only those of windows no draw ever read, as before.
+/// the ceiling of the shared memory again (for those of windows a draw read,
+/// ample room and a few at a time: [`evicted_now`], [`BACK_PER_PASS`]), the
+/// slots whose window was let go are looked at again whether a draw ever
+/// read that window or not; 0: only those of windows no draw ever read, as
+/// before.
 ///
 /// A slot of a window a draw read once stayed null otherwise until a draw
 /// read it through a table again, which a shader that picks it by index
@@ -779,23 +781,39 @@ enum Evicted {
     /// Made again (by a draw, or from a newer record), or of a window no
     /// draw ever read with room again: looked at as any other.
     Again,
-    /// Of a window a draw read, with room again (E29): looked at as any
+    /// Of a window a draw read, with ample room again (E29b): looked at as any
     /// other, and the window made for it counts as drawn.
     Back,
 }
 
 /// [`Evicted`] for a slot that `shows_none` (still null), with `room`
-/// under the ceiling of the shared memory, whose window no draw ever read
-/// (`undrawn`), with [`evicted_back`] on or not (`back`).
-fn evicted_now(shows_none: bool, room: bool, undrawn: bool, back: bool) -> Evicted {
+/// under the ceiling of the shared memory ([`crate::residency::shared_short`]
+/// false) and with ample room (`roomy`, [`crate::residency::shared_roomy`]),
+/// whose window no draw ever read (`undrawn`), with [`evicted_back`] on or
+/// not (`back`).
+///
+/// E29b: those of windows a draw read come back only with ample room, a
+/// margin below where windows are let go. With room alone (E29) they came
+/// back as soon as the memory dipped under that line, took it back over,
+/// and were let go again five seconds later: at the shop's robbery (run l7,
+/// 28/11) 470,344 slots were made null where run l4 made 86,100, 359,327
+/// came back, the shared memory reached 7,338 MB of 7,492 and allocations
+/// there failed.
+fn evicted_now(shows_none: bool, room: bool, roomy: bool, undrawn: bool, back: bool) -> Evicted {
     if !shows_none || (room && undrawn) {
         Evicted::Again
-    } else if room && back {
+    } else if roomy && back {
         Evicted::Back
     } else {
         Evicted::Kept
     }
 }
+
+/// E29b: how many slots of windows a draw read come back in one pass over
+/// the heap at most ([`Evicted::Back`]), so that the memory they take back
+/// is weighed again as it grows: 256 slots, some nine windows (run l6: 10,877
+/// slots of 371 windows, back in some 40 passes).
+const BACK_PER_PASS: usize = 256;
 
 /// `VICTORY_WINDOW_EVICT`: the pass over the heap lets go of the windows
 /// that its slots alone keep and that no draw read for a while: 1 (the
@@ -1442,18 +1460,24 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Slots made again (by a draw, or from a newer record) are looked at as
     // any other; with room again, so are those of windows no draw ever read
     // (a shader may pick them by index: they were let go only within half
-    // the margin of the ceiling), and those of windows a draw read (E29:
+    // the margin of the ceiling), and with ample room, a few at a time,
+    // those of windows a draw read (E29, E29b:
     // a shader may pick those by index too).
     if !back.is_empty() {
         back.retain(|&index| host.shows_none(index));
     }
     if !evicted.is_empty() {
         let room = !crate::residency::shared_short();
+        let roomy = crate::residency::shared_roomy();
         let again = evicted_back();
-        evicted.retain(|&index, &mut (_, undrawn)| match evicted_now(host.shows_none(index), room, undrawn, again) {
+        let mut quota = BACK_PER_PASS;
+        evicted.retain(|&index, &mut (_, undrawn)| match evicted_now(host.shows_none(index), room, roomy, undrawn, again) {
             Evicted::Kept => true,
             Evicted::Again => false,
+            // (The rest in the next passes, with ample room still.)
+            Evicted::Back if quota == 0 => true,
             Evicted::Back => {
+                quota -= 1;
                 back.insert(index);
                 EVICTED_BACK.fetch_add(1, Ordering::Relaxed);
                 false
@@ -6153,23 +6177,28 @@ mod tests {
     use super::staging_budget_per_frame;
     use super::{Evicted, evicted_now};
 
-    /// E29: with room, the slot of a window a draw read is looked at again
-    /// too, and its new window counts as drawn; without room, or with
-    /// `VICTORY_EVICTED_BACK=0`, it stays null as before.
+    /// E29, E29b: with ample room, the slot of a window a draw read is
+    /// looked at again too, and its new window counts as drawn; with room
+    /// alone, without room, or with `VICTORY_EVICTED_BACK=0`, it stays null
+    /// as before.
     #[test]
     fn slots_let_go_come_back_with_room() {
+        // Arguments: shows none, room, ample room, never drawn, switch.
         // Made again by a draw or from a newer record: as any other.
-        assert_eq!(evicted_now(false, false, false, true), Evicted::Again);
+        assert_eq!(evicted_now(false, false, false, false, true), Evicted::Again);
         // A window no draw read, with room: as before.
-        assert_eq!(evicted_now(true, true, true, true), Evicted::Again);
-        assert_eq!(evicted_now(true, true, true, false), Evicted::Again);
-        // A window a draw read (Lucia's body, run l6), with room: back.
-        assert_eq!(evicted_now(true, true, false, true), Evicted::Back);
-        // The same with the switch off: null until a draw reads it.
-        assert_eq!(evicted_now(true, true, false, false), Evicted::Kept);
+        assert_eq!(evicted_now(true, true, false, true, true), Evicted::Again);
+        assert_eq!(evicted_now(true, true, false, true, false), Evicted::Again);
+        // A window a draw read (Lucia's body, run l6: 5.2 GB used of 7.5),
+        // with ample room: back.
+        assert_eq!(evicted_now(true, true, true, false, true), Evicted::Back);
+        // With room alone (between 5.6 and 6.2 GB): null still (run l7).
+        assert_eq!(evicted_now(true, true, false, false, true), Evicted::Kept);
+        // The switch off: null until a draw reads it.
+        assert_eq!(evicted_now(true, true, true, false, false), Evicted::Kept);
         // Near the ceiling: null, whatever the window.
-        assert_eq!(evicted_now(true, false, false, true), Evicted::Kept);
-        assert_eq!(evicted_now(true, false, true, true), Evicted::Kept);
+        assert_eq!(evicted_now(true, false, false, false, true), Evicted::Kept);
+        assert_eq!(evicted_now(true, false, false, true, true), Evicted::Kept);
     }
 
     #[test]

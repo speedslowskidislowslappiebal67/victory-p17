@@ -156,6 +156,9 @@ static SHARED_FULL: AtomicBool = AtomicBool::new(false);
 /// Less than twice the margin left ([`shared_short`]).
 static SHARED_SHORT: AtomicBool = AtomicBool::new(false);
 
+/// Three margins or more left ([`shared_roomy`]).
+static SHARED_ROOMY: AtomicBool = AtomicBool::new(false);
+
 /// The margin kept under the budget the system gives this process of the PC's
 /// memory shared with the card: a twelfth of the budget, 512 MiB to 1,536 MiB
 /// (`VICTORY_SHARED_MARGIN_MB=<n>` sets it; 0: no guard). On a PC of 16 GB the
@@ -192,6 +195,7 @@ fn refresh_shared() {
     let tight = next_shared_tight(was, budget, used, margin);
     SHARED_FULL.store(budget != 0 && used.saturating_add(margin / 2) > budget, Ordering::Relaxed);
     SHARED_SHORT.store(budget != 0 && used.saturating_add(margin * 2) > budget, Ordering::Relaxed);
+    SHARED_ROOMY.store(budget != 0 && used.saturating_add(margin * 3) <= budget, Ordering::Relaxed);
     if tight != was {
         SHARED_TIGHT.store(tight, Ordering::Relaxed);
         tracing::warn!(
@@ -233,6 +237,17 @@ pub(crate) fn shared_full() -> bool {
 /// it let go of nearer the ceiling.
 pub(crate) fn shared_short() -> bool {
     SHARED_SHORT.load(Ordering::Relaxed) || starved()
+}
+
+/// Three times the margin or more under the ceiling of the PC's memory
+/// shared with the card is left (on a PC of 16 GB about 5.6 GB used of 7.3
+/// or less), and no allocation there just failed: one margin below where
+/// the pass over the heap starts letting go of windows ([`shared_short`]),
+/// it makes again the slots of windows a draw read that it let go of
+/// (`draw::heap_buffer_pass`, E29b), so that what it makes again does not
+/// take the memory back to where it lets go.
+pub(crate) fn shared_roomy() -> bool {
+    SHARED_ROOMY.load(Ordering::Relaxed) && !starved()
 }
 
 pub(crate) fn headroom() -> Option<u64> {
