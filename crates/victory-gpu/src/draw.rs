@@ -728,14 +728,72 @@ pub(crate) struct BufferSweep {
     /// Slots whose window was let go ([`evict_windows`]), with the record
     /// they were made from and whether no draw ever read the window: not
     /// looked at again while they hold it and are null (a draw that reads
-    /// one through a table makes it again; those of windows never drawn
-    /// are looked at again once there is room, [`crate::residency::shared_short`]).
+    /// one through a table makes it again; once there is room,
+    /// [`crate::residency::shared_short`], they are looked at again:
+    /// [`evicted_now`]).
     evicted: std::collections::HashMap<u32, (u64, bool)>,
+    /// Slots of windows a draw read, let go and looked at again with room
+    /// (E29, [`Evicted::Back`]) that are not made yet: the window made for
+    /// one counts as drawn ([`crate::shadow::drawn_now`]).
+    back: std::collections::HashSet<u32>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default(), evicted: Default::default() }
+        Self {
+            passes: 0,
+            ranges: HeapRanges(Vec::new()),
+            unwatched: Default::default(),
+            evicted: Default::default(),
+            back: Default::default(),
+        }
+    }
+}
+
+/// E29, `VICTORY_EVICTED_BACK` (1, the default): once there is room under
+/// the ceiling of the shared memory again, the slots whose window was let
+/// go are looked at again whether a draw ever read that window or not; 0:
+/// only those of windows no draw ever read, as before.
+///
+/// A slot of a window a draw read once stayed null otherwise until a draw
+/// read it through a table again, which a shader that picks it by index
+/// never does: on an RTX 4060 8 GB (28/11, Lucia's prologue, run l6) 10,877
+/// slots of 371 windows, all drawn once, were made null during the
+/// restaurant's flashback, and back in the cell Lucia's body was not drawn
+/// (her hair alone) for the rest of the scene with the shared memory at
+/// 5.2 GB of 7.5; in run l0 the same body was black (14,595 slots made null
+/// there), and in the runs with a few hundred at most it was whole.
+fn evicted_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EVICTED_BACK").is_none_or(|v| v != "0"))
+}
+
+/// Slots of windows a draw read, looked at again with room ([`Evicted::Back`]), since the start.
+pub(crate) static EVICTED_BACK: AtomicU64 = AtomicU64::new(0);
+
+/// What the pass over the heap does with a slot whose window was let go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Evicted {
+    /// Still null: not looked at.
+    Kept,
+    /// Made again (by a draw, or from a newer record), or of a window no
+    /// draw ever read with room again: looked at as any other.
+    Again,
+    /// Of a window a draw read, with room again (E29): looked at as any
+    /// other, and the window made for it counts as drawn.
+    Back,
+}
+
+/// [`Evicted`] for a slot that `shows_none` (still null), with `room`
+/// under the ceiling of the shared memory, whose window no draw ever read
+/// (`undrawn`), with [`evicted_back`] on or not (`back`).
+fn evicted_now(shows_none: bool, room: bool, undrawn: bool, back: bool) -> Evicted {
+    if !shows_none || (room && undrawn) {
+        Evicted::Again
+    } else if room && back {
+        Evicted::Back
+    } else {
+        Evicted::Kept
     }
 }
 
@@ -1286,7 +1344,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched, evicted } = &mut *kept;
+    let BufferSweep { passes, ranges, unwatched, evicted, back } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
@@ -1339,6 +1397,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        // Made again after its window, one a draw read, was let go (E29):
+        // the new window is one a draw read too.
+        if back.contains(&index) {
+            crate::shadow::drawn_now(&shadow);
+        }
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -1379,10 +1442,23 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // Slots made again (by a draw, or from a newer record) are looked at as
     // any other; with room again, so are those of windows no draw ever read
     // (a shader may pick them by index: they were let go only within half
-    // the margin of the ceiling).
+    // the margin of the ceiling), and those of windows a draw read (E29:
+    // a shader may pick those by index too).
+    if !back.is_empty() {
+        back.retain(|&index| host.shows_none(index));
+    }
     if !evicted.is_empty() {
         let room = !crate::residency::shared_short();
-        evicted.retain(|&index, &mut (_, undrawn)| host.shows_none(index) && !(room && undrawn));
+        let again = evicted_back();
+        evicted.retain(|&index, &mut (_, undrawn)| match evicted_now(host.shows_none(index), room, undrawn, again) {
+            Evicted::Kept => true,
+            Evicted::Again => false,
+            Evicted::Back => {
+                back.insert(index);
+                EVICTED_BACK.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        });
     }
     evict_windows(host, ranges, evicted);
     if crate::picked::on() {
@@ -6075,6 +6151,26 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+    use super::{Evicted, evicted_now};
+
+    /// E29: with room, the slot of a window a draw read is looked at again
+    /// too, and its new window counts as drawn; without room, or with
+    /// `VICTORY_EVICTED_BACK=0`, it stays null as before.
+    #[test]
+    fn slots_let_go_come_back_with_room() {
+        // Made again by a draw or from a newer record: as any other.
+        assert_eq!(evicted_now(false, false, false, true), Evicted::Again);
+        // A window no draw read, with room: as before.
+        assert_eq!(evicted_now(true, true, true, true), Evicted::Again);
+        assert_eq!(evicted_now(true, true, true, false), Evicted::Again);
+        // A window a draw read (Lucia's body, run l6), with room: back.
+        assert_eq!(evicted_now(true, true, false, true), Evicted::Back);
+        // The same with the switch off: null until a draw reads it.
+        assert_eq!(evicted_now(true, true, false, false), Evicted::Kept);
+        // Near the ceiling: null, whatever the window.
+        assert_eq!(evicted_now(true, false, false, true), Evicted::Kept);
+        assert_eq!(evicted_now(true, false, true, true), Evicted::Kept);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

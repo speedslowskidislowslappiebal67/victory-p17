@@ -516,10 +516,11 @@ fn memory_line(now: u64) {
     );
     let evicted = crate::draw::EVICTED.each_ref().map(|n| n.load(Ordering::Relaxed));
     tracing::info!(
-        "memory, windows and draws: never asked for by a draw {never}; not by one for 30 s {undrawn}; let go near the ceiling since the start: {} slots made null, {} windows, {} of them never drawn",
+        "memory, windows and draws: never asked for by a draw {never}; not by one for 30 s {undrawn}; let go near the ceiling since the start: {} slots made null, {} windows, {} of them never drawn; {} slots of windows a draw read looked at again with room (VICTORY_EVICTED_BACK=0: not)",
         evicted[0],
         evicted[1],
-        evicted[2]
+        evicted[2],
+        crate::draw::EVICTED_BACK.load(Ordering::Relaxed)
     );
     let refused = crate::shadow::WINDOWS_REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed));
     if refused.iter().any(|&n| n > 0) {

@@ -5613,6 +5613,15 @@ pub(crate) fn never_drawn(shadow: &Shadow) -> bool {
     shadow.window && shadow.drawn.load(Ordering::Relaxed) == 0
 }
 
+/// Counts `shadow` as asked for by a draw now: the window of a slot of the
+/// heap let go near the ceiling and made again by the pass over the heap
+/// (`draw::heap_buffer_pass`, E29) is let go again after a while without
+/// draws, as the one it replaces was, rather than kept as one no draw ever
+/// read (those are let go only within half the margin of the ceiling).
+pub(crate) fn drawn_now(shadow: &Shadow) {
+    shadow.drawn.store(crate::host::moment(), Ordering::Relaxed);
+}
+
 /// Which new windows are refused near the ceiling of the shared memory
 /// (`VICTORY_WINDOW_CAP`): 0 none; 1, the default, those the pass over the
 /// heap asks for within the margin, and every one for 3 s after the system
