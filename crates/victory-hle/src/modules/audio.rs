@@ -691,6 +691,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    raise_decoder();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -700,6 +701,26 @@ fn wake_decoder() {
                 .map_or_else(|_| std::thread::current(), |h| h.thread().clone())
         })
         .unpark();
+}
+
+/// The decoding thread runs above the threads of ours that map pages, copy
+/// and submit (above normal priority: `xmem::lift_thread`, the mapping
+/// pool, `cores`, the queue's helpers). When they hold every core, as in a
+/// busy street, a decoder at normal priority can wait far longer than the
+/// 2.7 ms an output block lasts. Run `v1_jason_reel` (28/11, RTX 4060,
+/// Ryzen 5 5600): the PC's sound output went to exact zeros for 10 ms at a
+/// time 126 times in 13 minutes, up to 31 times a minute. Its work is
+/// small. `VICTORY_XMA_PRIORITY=0`: left at normal priority.
+fn raise_decoder() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        if std::env::var_os("VICTORY_XMA_PRIORITY").is_some_and(|v| v == "0") {
+            return;
+        }
+        // SAFETY: a plain call on this thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+    }
 }
 
 /// Runs an XMA command; false for one this does not know.
