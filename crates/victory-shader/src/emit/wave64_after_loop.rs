@@ -870,6 +870,66 @@ fn water_light_takes_the_paired_form_or_none() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The lamps' clustering (`crate::emit::PAIRED_FIRST`) on a host of 32-lane waves: by its
+/// digest the paired form before any other, and where the paired form refuses the program,
+/// the usual way (as under another digest), never a refusal of its own.
+#[test]
+fn paired_first_takes_the_paired_form_or_the_usual_way() {
+    const TEST: &str = "WAVE64_PAIRED_FIRST_TEST";
+    if std::env::var_os(TEST).is_some() {
+        let translate = |c: &crate::dxbc::Container<'_>, program: &NativeProgram| {
+            let p = crate::spill::build(program).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &program.layout, program.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, program).unwrap();
+            let old = lower::TEST_HOST_WAVE.replace(Some(32));
+            let chosen = crate::emit::emit(c, program, &p, &st, &io, &res);
+            let paired = crate::emit::paired_fallback(c, program, &p, &io, &res);
+            lower::TEST_HOST_WAVE.set(old);
+            (chosen, paired)
+        };
+        let refused = |r: &Result<HostShader, ShaderError>| {
+            matches!(
+                r,
+                Err(ShaderError::Unsupported {
+                    what: "a paired FP32 section without a proven full reduction",
+                    ..
+                })
+            )
+        };
+        let bytes = crate::dxbc::build(&[]);
+        // (a digest of zeros)
+        let other = crate::dxbc::Container::parse(&bytes).unwrap();
+        let one = Some(0x3FF0_0000);
+        for digest in crate::emit::PAIRED_FIRST {
+            let mut first = other.clone();
+            first.digest = digest;
+            // a host thread for two console lanes: 32 threads to a console wave of 64
+            let (chosen, paired) = translate(&first, &water_sums(false, one));
+            let chosen = chosen.expect("the paired form");
+            let (paired, wave) = paired.expect("the paired form");
+            assert_eq!(wave, Some(32));
+            assert_eq!(chosen.dxil, paired.dxil, "emit's choice");
+            // refused in the paired form: the usual way, as under another digest
+            let (chosen, paired) = translate(&first, &water_sums(true, one));
+            assert!(refused(&paired.map(|(shader, _)| shader)));
+            assert!(!refused(&chosen));
+            let usual = translate(&other, &water_sums(true, one)).0;
+            assert_eq!(chosen.is_ok(), usual.is_ok());
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["paired_first_takes_the_paired_form_or_the_usual_way", "--nocapture"])
+        .env(TEST, "1")
+        .env_remove("VICTORY_WAVE_PAIRS")
+        .env_remove("VICTORY_WAVE_PAIRS_FP32")
+        .env_remove("VICTORY_SHADER_OPT")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
 #[test]
 fn paired_permute_rejects_gds() {
     let mut body = vec![vop1(0x01, 2, k(11)), 0xdace_0000, 0x0100_0200];

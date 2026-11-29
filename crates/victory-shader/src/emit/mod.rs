@@ -601,6 +601,24 @@ const WATER_LIGHT: [[u8; 16]; 2] = [
     [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6],
 ];
 
+/// Programs that take the paired form ([`paired_fallback`]) before any other on a host of
+/// 32-lane waves, by container digest, and the usual way if it refuses them.
+///
+/// The lamps' clustering (`tiled_lighting:CS_ClusterLightsWorldSpace`, GTA VI 1.0.2.1;
+/// `victory-gpu` names it d3e5b737ea7cc150): a group of 4x4x4 cells is one console wave of 64.
+/// Each lane tests one lamp of a batch of 64 against the group's bounds; the wave's ballot of
+/// those tests is walked lamp by lamp (`s_ff1` over each 32-bit half of it), each cell testing
+/// the lamp against its own bounds and setting its bit in the cell's lamp mask. No exact form
+/// but the paired one takes it (a lane mask read as data where a half-wave runs alone,
+/// first-lane reads where not every lane runs), so it took the last, approximate one, each host
+/// wave of 32 a wave of its own: a cell walked only the ballot of its own half-wave, the lamps
+/// its half had tested, and lost the others. Night scenes had lamps that lit almost nothing
+/// (runs n1_p5_sansdlss_bar and p5_bar, 2026-11-29). `VICTORY_WAVE_PAIRS=0`: the usual way.
+#[rustfmt::skip]
+const PAIRED_FIRST: [[u8; 16]; 1] = [
+    [0xdd, 0x60, 0x7f, 0x04, 0x36, 0xe0, 0xf3, 0x9e, 0x27, 0xc6, 0xad, 0xf6, 0xfe, 0x0c, 0xbf, 0x34],
+];
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -637,6 +655,23 @@ pub fn emit(
                 what: "the water's tiled light in a form other than paired Wave64",
             }),
         };
+    }
+    // The paired form first, then the usual way ([`PAIRED_FIRST`]).
+    if wave32_compute
+        && PAIRED_FIRST.contains(&c.digest)
+        && std::env::var_os("VICTORY_WAVE_PAIRS").is_none_or(|v| v != "0")
+    {
+        let paired = paired_fallback(c, native, p, io, res);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &paired {
+                Ok((_, wave)) => eprintln!("WAVE64-PAIRED-FIRST paired Wave64: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-PAIRED-FIRST paired Wave64: {e}"),
+            }
+        }
+        if let Ok((shader, Some(32))) = paired {
+            return Ok(shader);
+        }
+        lower::take_needs();
     }
     let listed = WAVE_PAIRS_HERE.get();
     if listed && wave32_compute {
