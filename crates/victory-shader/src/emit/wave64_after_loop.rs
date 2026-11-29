@@ -870,9 +870,10 @@ fn water_light_takes_the_paired_form_or_none() {
     assert!(output.status.success(), "{output:?}");
 }
 
-/// The lamps' clustering (`crate::emit::PAIRED_FIRST`) on a host of 32-lane waves: by its
-/// digest the paired form before any other, and where the paired form refuses the program,
-/// the usual way (as under another digest), never a refusal of its own.
+/// The programs of `crate::emit::PAIRED_FIRST` on a host of 32-lane waves: by their digest the
+/// paired form before any other, and where the paired form refuses a program, the usual way
+/// (as under another digest), never a refusal of its own; `VICTORY_PAIRED_FIRST=lamps`, the
+/// lamps' clustering alone, `0`, none of them.
 #[test]
 fn paired_first_takes_the_paired_form_or_the_usual_way() {
     const TEST: &str = "WAVE64_PAIRED_FIRST_TEST";
@@ -901,33 +902,53 @@ fn paired_first_takes_the_paired_form_or_the_usual_way() {
         // (a digest of zeros)
         let other = crate::dxbc::Container::parse(&bytes).unwrap();
         let one = Some(0x3FF0_0000);
-        for digest in crate::emit::PAIRED_FIRST {
+        let setting = std::env::var("VICTORY_PAIRED_FIRST").unwrap_or_default();
+        let text =
+            |r: Result<HostShader, ShaderError>| r.map(|s| s.dxil).map_err(|e| e.to_string());
+        // the usual way, under a digest of no list
+        let usual = text(translate(&other, &water_sums(false, one)).0);
+        for (k, digest) in crate::emit::PAIRED_FIRST.into_iter().enumerate() {
             let mut first = other.clone();
             first.digest = digest;
-            // a host thread for two console lanes: 32 threads to a console wave of 64
             let (chosen, paired) = translate(&first, &water_sums(false, one));
-            let chosen = chosen.expect("the paired form");
+            let chosen = text(chosen);
+            // a host thread for two console lanes: 32 threads to a console wave of 64
             let (paired, wave) = paired.expect("the paired form");
             assert_eq!(wave, Some(32));
-            assert_eq!(chosen.dxil, paired.dxil, "emit's choice");
+            let taken = match setting.as_str() {
+                "0" => false,
+                "lamps" => k == 0,
+                _ => true,
+            };
+            if taken {
+                assert_eq!(chosen, Ok(paired.dxil), "emit's choice, program {k}");
+            } else {
+                assert_eq!(chosen, usual, "the usual way, program {k}");
+            }
             // refused in the paired form: the usual way, as under another digest
             let (chosen, paired) = translate(&first, &water_sums(true, one));
             assert!(refused(&paired.map(|(shader, _)| shader)));
             assert!(!refused(&chosen));
-            let usual = translate(&other, &water_sums(true, one)).0;
-            assert_eq!(chosen.is_ok(), usual.is_ok());
+            let usual_too = translate(&other, &water_sums(true, one)).0;
+            assert_eq!(chosen.is_ok(), usual_too.is_ok());
         }
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["paired_first_takes_the_paired_form_or_the_usual_way", "--nocapture"])
-        .env(TEST, "1")
-        .env_remove("VICTORY_WAVE_PAIRS")
-        .env_remove("VICTORY_WAVE_PAIRS_FP32")
-        .env_remove("VICTORY_SHADER_OPT")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    for setting in [None, Some("lamps"), Some("0")] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["paired_first_takes_the_paired_form_or_the_usual_way", "--nocapture"])
+            .env(TEST, "1")
+            .env_remove("VICTORY_WAVE_PAIRS")
+            .env_remove("VICTORY_WAVE_PAIRS_FP32")
+            .env_remove("VICTORY_SHADER_OPT")
+            .env_remove("VICTORY_PAIRED_FIRST");
+        if let Some(v) = setting {
+            child.env("VICTORY_PAIRED_FIRST", v);
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "VICTORY_PAIRED_FIRST={setting:?}: {output:?}");
+    }
 }
 
 #[test]

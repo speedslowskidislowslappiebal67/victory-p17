@@ -79,6 +79,7 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_WAVE_PAIRS",
             "VICTORY_WAVE_PAIRS_FP32",
+            "VICTORY_PAIRED_FIRST",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

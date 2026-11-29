@@ -602,22 +602,84 @@ const WATER_LIGHT: [[u8; 16]; 2] = [
 ];
 
 /// Programs that take the paired form ([`paired_fallback`]) before any other on a host of
-/// 32-lane waves, by container digest, and the usual way if it refuses them.
+/// 32-lane waves, by container digest, and the usual way if it refuses them (GTA VI 1.0.2.1;
+/// each named by the hash `victory-gpu` logs it by). They are the console wave64 programs that
+/// took the last, approximate form here, each host wave of 32 a wave of its own, so that a result
+/// over the whole console wave became two results over its halves, and that the paired form
+/// translates, with the validator's approval: 23 of the 24 compute programs in that form among
+/// the 1,229 that six runs launched (survey of 2026-11-29). Not here: the hair's shadow masks
+/// (`shadowmask:CS_GenerateShadowMasks_HairOnly`), whose FP32 sum the paired form cannot replay,
+/// and the particles' light atlas (`ptx_prerender:ptfx_CS_lightAtlas_Sprite` and `_Trail`),
+/// the two programs whose wave-wide form lost the card (runs 121-124), kept as they were.
 ///
-/// The lamps' clustering (`tiled_lighting:CS_ClusterLightsWorldSpace`, GTA VI 1.0.2.1;
-/// `victory-gpu` names it d3e5b737ea7cc150): a group of 4x4x4 cells is one console wave of 64.
-/// Each lane tests one lamp of a batch of 64 against the group's bounds; the wave's ballot of
-/// those tests is walked lamp by lamp (`s_ff1` over each 32-bit half of it), each cell testing
-/// the lamp against its own bounds and setting its bit in the cell's lamp mask. No exact form
-/// but the paired one takes it (a lane mask read as data where a half-wave runs alone,
-/// first-lane reads where not every lane runs), so it took the last, approximate one, each host
-/// wave of 32 a wave of its own: a cell walked only the ballot of its own half-wave, the lamps
-/// its half had tested, and lost the others. Night scenes had lamps that lit almost nothing
-/// (runs n1_p5_sansdlss_bar and p5_bar, 2026-11-29). `VICTORY_WAVE_PAIRS=0`: the usual way.
+/// The lamps' clustering first (`tiled_lighting:CS_ClusterLightsWorldSpace`): a group of 4x4x4
+/// cells is one console wave of 64. Each lane tests one lamp of a batch of 64 against the
+/// group's bounds; the wave's ballot of those tests is walked lamp by lamp (`s_ff1` over each
+/// 32-bit half of it), each cell testing the lamp against its own bounds and setting its bit in
+/// the cell's lamp mask. No exact form but the paired one takes it (a lane mask read as data
+/// where a half-wave runs alone, first-lane reads where not every lane runs). In the
+/// approximate form a cell walked only the ballot of its own half-wave, the lamps its half had
+/// tested, and lost the others: night scenes had lamps that lit almost nothing (runs
+/// n1_p5_sansdlss_bar and p5_bar, 2026-11-29).
+///
+/// [`paired_first`] says which of them take it (`VICTORY_PAIRED_FIRST`); `VICTORY_WAVE_PAIRS=0`
+/// (no paired form at all): none.
 #[rustfmt::skip]
-const PAIRED_FIRST: [[u8; 16]; 1] = [
+const PAIRED_FIRST: [[u8; 16]; 21] = [
+    // d3e5b737ea7cc150 tiled_lighting:CS_ClusterLightsWorldSpace
     [0xdd, 0x60, 0x7f, 0x04, 0x36, 0xe0, 0xf3, 0x9e, 0x27, 0xc6, 0xad, 0xf6, 0xfe, 0x0c, 0xbf, 0x34],
+    // f133e35efed2a48a cascadeshadows_rendering:CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    [0xe3, 0x87, 0xb8, 0x4f, 0xdc, 0x0c, 0xf2, 0x23, 0x89, 0xa6, 0xf8, 0x91, 0x95, 0xb7, 0x21, 0x76],
+    // 20b78ee12ecdb57d cascadeshadows_rendering:CS_ShadowRenderTiledCascadesCBPPPC
+    [0x96, 0x14, 0x55, 0x50, 0xa0, 0xc6, 0x7e, 0x48, 0xd3, 0xe7, 0x5f, 0x0b, 0x06, 0x01, 0x1f, 0x7e],
+    // ce79e9eba7ae0348 cascadeshadows_rendering:CS_ShadowRenderTiledCascadesPPPC
+    [0x39, 0xd2, 0x98, 0x3b, 0x3f, 0x1a, 0x41, 0xe0, 0x93, 0x90, 0x7e, 0x21, 0x8a, 0x8d, 0x11, 0x77],
+    // fa0bd10a35bfef3c cascadeshadows_rendering:CS_ShadowRenderTiledMiscAlphaPPPC
+    [0x68, 0xbf, 0x77, 0x35, 0x1a, 0xdc, 0x9d, 0x64, 0xac, 0xb7, 0x45, 0xb2, 0x2d, 0x0b, 0xe9, 0xd3],
+    // 2e92491c2ae5472b firevbuffer:CS_EntityFireResolve_Scalarized
+    [0x1b, 0x09, 0xe7, 0x25, 0x51, 0x0e, 0xa6, 0x97, 0xd0, 0xb5, 0x2a, 0xff, 0x4b, 0xdf, 0xaf, 0x72],
+    // 0a5d4f9047b3dce4 indirect_light_probes:CS_IrradianceCache_IntegrateIrradianceSH
+    [0xeb, 0x1c, 0x06, 0x2c, 0xf6, 0xb4, 0x91, 0xb7, 0xf4, 0xaf, 0xa6, 0x5b, 0xd8, 0x1f, 0x0e, 0x48],
+    // be14e72d86362031 indirect_light_probes:CS_IrradianceCache_ShadeSecondary
+    [0x89, 0xa7, 0xc0, 0xc9, 0x80, 0x1f, 0x34, 0x10, 0x3a, 0xde, 0x39, 0xdf, 0xec, 0x00, 0x47, 0x36],
+    // a53a7977fe762268 indirect_light_probes:CS_IrradianceCache_Shade
+    [0xf2, 0xdd, 0x09, 0xfc, 0x9e, 0xe8, 0x19, 0xe1, 0x77, 0xe8, 0x43, 0xfd, 0x98, 0x16, 0xcd, 0x0e],
+    // 3c196d81eca7ff15 lens_flares:CS_ScanMip0
+    [0xbb, 0x07, 0xe5, 0x1d, 0xe3, 0xb9, 0x75, 0x65, 0xcf, 0x96, 0x97, 0x66, 0xd2, 0x20, 0x23, 0xef],
+    // acf14a70f37fb012 lens_flares:CS_ScanMip1
+    [0x41, 0x94, 0x62, 0xab, 0x36, 0x35, 0x6b, 0xe3, 0xc7, 0x0b, 0xf7, 0x43, 0x68, 0x35, 0x2b, 0x04],
+    // f79824724d8e2daf lens_flares:CS_ScanMip2
+    [0x1e, 0x35, 0x05, 0xa4, 0xe7, 0xdf, 0x61, 0x95, 0x9f, 0x14, 0xcb, 0x86, 0xf1, 0x10, 0xc9, 0x73],
+    // f0aa2b1e79275592 lens_flares:CS_ScanMip3
+    [0x75, 0x40, 0x99, 0x44, 0x7d, 0x21, 0xe8, 0x24, 0x39, 0x4d, 0x18, 0xb0, 0x87, 0x2a, 0xee, 0x98],
+    // 136986812880cead scattering_transmittance_system:CS_GatherDensityAreaForReadBack
+    [0x0f, 0xc5, 0xf6, 0xc6, 0x55, 0x90, 0x4e, 0x08, 0x63, 0x97, 0x5f, 0x9e, 0x38, 0x80, 0x90, 0xd7],
+    // ce2378e5e8711aad scattering_transmittance_system:CS_GatherDiffusion
+    [0x87, 0xf6, 0xd1, 0x6d, 0x1b, 0x30, 0xf8, 0x31, 0x9d, 0x5f, 0xa7, 0xcc, 0x13, 0x6b, 0x96, 0xfc],
+    // 8dd8d739047fe557 shader_binning_utils:CS_GenerateShaderBinOffsets
+    [0x91, 0x9f, 0xa8, 0xda, 0x66, 0xa6, 0xee, 0xe0, 0x3b, 0xbc, 0xa0, 0x43, 0x85, 0xf0, 0xfc, 0x36],
+    // 71883e40620a567a sr_denoising:CS_TemporalResolve2_Opaque_FrameStatistics
+    [0x2b, 0x53, 0xca, 0x68, 0x7f, 0xa9, 0xa5, 0xe8, 0x68, 0xfc, 0x60, 0x03, 0x62, 0x7b, 0xc6, 0x0e],
+    // b7953a05b189dfc1 sr_tracing:CS_DeferredFallbacksAlpha_SkyProbe
+    [0x20, 0xcb, 0xd0, 0xdb, 0xb1, 0xfd, 0x85, 0xfa, 0xd8, 0xd8, 0x37, 0x2e, 0xdd, 0xe8, 0x2c, 0x03],
+    // e4a9f58e3acfcf7b vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Scalarized
+    [0x48, 0x9f, 0xa6, 0x03, 0x2f, 0x23, 0x5d, 0x7f, 0xa7, 0xa2, 0x4a, 0xe5, 0x63, 0x21, 0xed, 0x52],
+    // c4183d3cbee28e8e vfx_proj_decal_vbuffer:CS_ProjDecalResolve_Vectorized
+    [0x40, 0xb3, 0x53, 0xb4, 0xa7, 0x49, 0x11, 0x95, 0x69, 0xf7, 0xad, 0x67, 0xd6, 0x7f, 0x29, 0x32],
+    // 1a61a99e8379f7d6 water_interaction_foam:CS_DisturbersContribution
+    [0x41, 0x79, 0x94, 0x3d, 0xe4, 0x44, 0xc2, 0xfd, 0x55, 0xcc, 0xce, 0xf9, 0xd0, 0xce, 0xb7, 0x5b],
 ];
+
+/// `VICTORY_PAIRED_FIRST`: unset (or any other value), every program of [`PAIRED_FIRST`]
+/// takes the paired form first; `lamps`, the lamps' clustering alone; `0`, none of them (each
+/// the usual way). Part of the shader cache's key (`victory-gpu`'s `shader_cache`).
+fn paired_first(digest: &[u8; 16]) -> bool {
+    match std::env::var("VICTORY_PAIRED_FIRST").as_deref() {
+        Ok("0") => false,
+        Ok("lamps") => *digest == PAIRED_FIRST[0],
+        _ => PAIRED_FIRST.contains(digest),
+    }
+}
 
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
@@ -658,7 +720,7 @@ pub fn emit(
     }
     // The paired form first, then the usual way ([`PAIRED_FIRST`]).
     if wave32_compute
-        && PAIRED_FIRST.contains(&c.digest)
+        && paired_first(&c.digest)
         && std::env::var_os("VICTORY_WAVE_PAIRS").is_none_or(|v| v != "0")
     {
         let paired = paired_fallback(c, native, p, io, res);
