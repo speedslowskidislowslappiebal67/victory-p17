@@ -587,6 +587,20 @@ fn paired_fallback(
     paired_with(c, native, p, Some((io, res)))
 }
 
+/// The water's light in tiles (`water_shading:CS_TransmissionVolumetrics_Tiled` and
+/// `_Tiled_LocalLights`, GTA VI 1.0.2.1; `victory-gpu` names them 5dc3b25986622949 and
+/// 6f225b641c5b0708) by container digest: one console wave of 64 a group. On a host of
+/// 32-lane waves they take the paired form ([`paired_fallback`]: a host thread for console
+/// lanes n and n + 32, no group barrier, their FP32 sums replayed exactly) before any other,
+/// and its refusal is theirs: in the wave-wide form ([`widen`]) they left whole tiles of open
+/// water dark, around boats, along shores and under bridges, and took about 15 ms of the
+/// card a frame (RTX 5070, 2026-11-26). `VICTORY_WAVE_PAIRS=0` (no paired form): refused.
+#[rustfmt::skip]
+const WATER_LIGHT: [[u8; 16]; 2] = [
+    [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90],
+    [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6],
+];
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -600,6 +614,30 @@ pub fn emit(
     lower::take_needs();
     let wave32_compute =
         native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32;
+    // The water's light in tiles: the paired form or none ([`WATER_LIGHT`]).
+    if wave32_compute && WATER_LIGHT.contains(&c.digest) {
+        let paired = if std::env::var_os("VICTORY_WAVE_PAIRS").is_some_and(|v| v == "0") {
+            Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "the water's tiled light without the paired form (VICTORY_WAVE_PAIRS=0)",
+            })
+        } else {
+            paired_fallback(c, native, p, io, res)
+        };
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &paired {
+                Ok((_, wave)) => eprintln!("WAVE64-WATER paired Wave64: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-WATER paired Wave64: {e}"),
+            }
+        }
+        return match paired? {
+            (shader, Some(32)) => Ok(shader),
+            _ => Err(ShaderError::Unsupported {
+                offset: 0,
+                what: "the water's tiled light in a form other than paired Wave64",
+            }),
+        };
+    }
     let listed = WAVE_PAIRS_HERE.get();
     if listed && wave32_compute {
         match paired_with(c, native, p, Some((io, res))) {
@@ -737,8 +775,10 @@ pub fn emit(
         // and `_Tiled_LocalLights`, GTA VI 1.0.2.1) are of that shape too: groups of 64,
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
-        // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
+        // or fog on NVIDIA). Widened, they translated (4 and 7 branches taken wave-wide).
         // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches).
+        // (The two tiled ones are no longer listed: widened, they left whole tiles of open
+        // water dark; they take the paired form before any other, or none: [`WATER_LIGHT`].)
         // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
         // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
@@ -749,8 +789,6 @@ pub fn emit(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
-                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
