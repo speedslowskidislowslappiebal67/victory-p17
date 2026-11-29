@@ -4074,7 +4074,9 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{
+            AIR, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MISS_LINEAR_DEPTH, MissNote, RADIANCE, Role, Views,
+        };
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4212,6 +4214,8 @@ impl State {
                 entry(ResourceType::Srv, at)
             }
         };
+        // Whether the depth found is in metres along the view.
+        let mut linear_depth = false;
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
                 let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
@@ -4245,6 +4249,20 @@ impl State {
                             d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
                         })
                 })
+            })
+            .or_else(|| {
+                // None of the picture's size (the user's version of the title,
+                // run n1 of 2026-11-29: MISS_DEPTH names a 1x1 R8G8B8A8): the
+                // program's own depth, of its image's size, in metres along
+                // the view.
+                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                let found = entry(ResourceType::Srv, MISS_LINEAR_DEPTH).filter(|(d, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && d.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT
+                        && (d.Width, d.Height) == size
+                })?;
+                linear_depth = true;
+                Some(found)
             }),
             Role::Radiance | Role::Air => image,
         };
@@ -4288,7 +4306,7 @@ impl State {
         let format = if role == Role::Resolve { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
-        // (32-bit) of the whole.
+        // (32-bit) of the whole, or its own of the image's size (in metres).
         let sizes = match role {
             Role::Miss => {
                 use windows::Win32::Graphics::Dxgi::Common::{
@@ -4321,6 +4339,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            linear_depth,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

@@ -109,6 +109,14 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// of the picture's size).
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
 pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// Where the miss program reads its own depth: R32_FLOAT, of its image's size,
+/// in metres along the view (its code multiplies it by the view's ray,
+/// 06bb6e728c7c99bf at 0x0398 and 0x04e8; the normals are packed next to it,
+/// at (1, 88)). In the user's version of the title [`MISS_DEPTH`] names a 1x1
+/// R8G8B8A8 texture (run n1, 2026-11-29): this is the depth there is.
+pub(crate) const MISS_LINEAR_DEPTH: (u8, u32) = (1, 96);
+/// The stand-in's root constants (`RS` in [`SOURCE`]).
+const WORDS: usize = 15;
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
@@ -237,7 +245,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -247,7 +255,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float lowest; float slower;
+    float lowest; float slower; uint linear_depth;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -262,9 +270,11 @@ RWStructuredBuffer<float4> points : register(u2);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
+// The depth is the title's reversed one (near / z) or, with `linear_depth`,
+// metres along the view (none, below 0 or past 1000: the sky, 1000).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
-    float z = min(near / max(d, 1e-7), 1000.0);
+    float z = linear_depth != 0 ? (d > 0.0 ? min(d, 1000.0) : 1000.0) : min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
@@ -627,6 +637,9 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// The depth is in metres along the view ([`MISS_LINEAR_DEPTH`]), not the
+    /// title's reversed depth.
+    pub(crate) linear_depth: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -756,7 +769,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 14];
+    let mut words = [0u32; WORDS];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -769,6 +782,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let [lowest, slower] = floor();
     words[12] = lowest.to_bits();
     words[13] = slower.to_bits();
+    words[14] = u32::from(views.linear_depth);
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -835,6 +849,22 @@ mod tests {
         assert_eq!(parse_specular("0.6, 0.25"), Some(Specular { share: 0.6, sky: 0.25 }));
         assert_eq!(parse_specular("0.6,7"), Some(Specular { share: 0.6, sky: 1.0 }));
         assert_eq!(parse_specular("0.6,x"), Some(Specular { share: 0.6, sky: 0.0 }));
+    }
+
+    /// The root signature holds as many constants as `after` sets, and the
+    /// last of the constant buffer is the depth's kind.
+    #[test]
+    fn constants_match_the_root_signature() {
+        assert!(SOURCE.contains(&format!("RootConstants(num32BitConstants={WORDS}, b0)")));
+        let set = SOURCE
+            .split("cbuffer Set")
+            .nth(1)
+            .and_then(|s| s.split('{').nth(1))
+            .and_then(|s| s.split("};").next())
+            .unwrap();
+        let names = set.split(';').filter(|d| d.trim().starts_with("float ") || d.trim().starts_with("uint ")).count();
+        assert_eq!(names, WORDS);
+        assert!(set.trim_end().trim_end_matches(';').ends_with("uint linear_depth"));
     }
 
     #[test]
