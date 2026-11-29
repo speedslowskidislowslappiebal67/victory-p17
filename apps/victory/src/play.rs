@@ -71,6 +71,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),
     ("VICTORY_AMBIENT_SPECULAR", "1"),
+    // No point gets less than this share of the room's light as the last seconds showed it
+    ("VICTORY_AMBIENT_FLOOR", "0.35"),
     // Pixel programs keep the console's early depth test
     ("VICTORY_EARLY_DEPTH", "1"),
     // Left out: the decal heap's defragmentation and the heat-haze pass
