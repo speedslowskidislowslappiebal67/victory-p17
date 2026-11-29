@@ -22,54 +22,88 @@ const TRAILER: u32 = 0xFFFF_ACE1;
 
 /// A complex radix-2 FFT of 2048 points.
 struct Fft {
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-    rev: Vec<u16>,
+    /// The bit-reversal permutation as the pairs it swaps, each pair once.
+    swaps: Vec<(u16, u16)>,
+    /// The twiddles stage by stage, each stage's in the order it uses them:
+    /// the stage whose groups hold `half` butterflies reads `half..2 * half`.
+    tw_re: Vec<f32>,
+    tw_im: Vec<f32>,
 }
 
 fn fft() -> &'static Fft {
     static FFT: std::sync::OnceLock<Fft> = std::sync::OnceLock::new();
     FFT.get_or_init(|| {
         let bits = N.trailing_zeros();
-        let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
-        let (cos, sin) = (0..N / 2)
+        let swaps = (0..N)
+            .map(|i| (i, i.reverse_bits() >> (usize::BITS - bits)))
+            .filter(|&(i, j)| i < j)
+            .map(|(i, j)| (i as u16, j as u16))
+            .collect();
+        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..N / 2)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        Fft { cos, sin, rev }
+        // the same values as one table read at a stride, laid out in a row
+        let (mut tw_re, mut tw_im) = (vec![0f32; N], vec![0f32; N]);
+        let mut half = 1;
+        while half < N {
+            let step = N / (2 * half);
+            for k in 0..half {
+                tw_re[half + k] = cos[k * step];
+                tw_im[half + k] = sin[k * step];
+            }
+            half *= 2;
+        }
+        Fft { swaps, tw_re, tw_im }
     })
 }
 
 impl Fft {
     /// In place; `inverse` flips the sign of the exponent and does not scale.
     fn run(&self, re: &mut [f32; N], im: &mut [f32; N], inverse: bool) {
-        for i in 0..N {
-            let j = self.rev[i] as usize;
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
+        for &(i, j) in &self.swaps {
+            let (i, j) = (usize::from(i), usize::from(j));
+            re.swap(i, j);
+            im.swap(i, j);
         }
         let sign = if inverse { -1.0 } else { 1.0 };
-        let mut len = 2;
-        while len <= N {
-            let half = len / 2;
-            let step = N / len;
-            for start in (0..N).step_by(len) {
-                for k in 0..half {
-                    let (wr, wi) = (self.cos[k * step], sign * self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + half);
-                    let (br, bi) = (re[b] * wr - im[b] * wi, re[b] * wi + im[b] * wr);
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
-                }
+        let mut half = 1;
+        while half < N {
+            let (wr, wi) = (&self.tw_re[half..2 * half], &self.tw_im[half..2 * half]);
+            for (gr, gi) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+                let (ar, br) = gr.split_at_mut(half);
+                let (ai, bi) = gi.split_at_mut(half);
+                butterflies(ar, ai, br, bi, wr, wi, sign);
             }
-            len *= 2;
+            half *= 2;
         }
+    }
+}
+
+/// One group's butterflies: `a` is its first half, `b` its second, `w` the
+/// stage's twiddles (the imaginary parts times `sign`). The arithmetic of one
+/// butterfly at a time, on slices of one length with no bounds checks in the
+/// loop, so the compiler does several butterflies per instruction.
+fn butterflies(
+    ar: &mut [f32],
+    ai: &mut [f32],
+    br: &mut [f32],
+    bi: &mut [f32],
+    wr: &[f32],
+    wi: &[f32],
+    sign: f32,
+) {
+    let n = ar.len();
+    let (ai, br, bi, wr, wi) = (&mut ai[..n], &mut br[..n], &mut bi[..n], &wr[..n], &wi[..n]);
+    for k in 0..n {
+        let (cr, ci) = (wr[k], sign * wi[k]);
+        let (tr, ti) = (br[k] * cr - bi[k] * ci, br[k] * ci + bi[k] * cr);
+        br[k] = ar[k] - tr;
+        bi[k] = ai[k] - ti;
+        ar[k] += tr;
+        ai[k] += ti;
     }
 }
 
@@ -399,9 +433,9 @@ mod tests {
         out
     }
 
-    /// The eight-bin sum and the silent blocks left out give the first
-    /// version's samples exactly (a zero may differ in sign, which `!=` does
-    /// not see).
+    /// The FFT's stages over contiguous twiddles, the eight-bin sum and the
+    /// silent blocks left out give the first version's samples exactly (a
+    /// zero may differ in sign, which `!=` does not see).
     #[test]
     fn gives_the_samples_of_the_first_version() {
         // silent stretches shorter and longer than the responses
