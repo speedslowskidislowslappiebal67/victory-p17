@@ -31,6 +31,8 @@
 //! `VICTORY_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
 //! `VICTORY_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
 //! stand-in's light coming back to it ([`once`]).
+//! `VICTORY_AMBIENT_FLOOR=<share>[,<slower>]`: no point gets less than `share`
+//! of the room's light as the last seconds showed it ([`floor`]).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
@@ -191,6 +193,34 @@ fn air() -> f32 {
     })
 }
 
+/// `VICTORY_AMBIENT_FLOOR=<share>[,<slower>]`: no point gets less than
+/// `share` (at most 1) of the room's light as the last seconds showed it: a
+/// memory of the cells' mean that rises as fast as the slow mean and falls
+/// `slower` times slower (8 if not given, at least 1). Unset or 0: no floor.
+///
+/// The estimate's source is the light the visible surfaces sent out the
+/// frame before, which the stand-in had raised. Where none of the title's
+/// own light is in sight (the camera facing a wall that only the stand-in
+/// lights), it gets back `level * a` of its own light each frame and the
+/// slow mean follows it down: black in a few seconds, the character in front
+/// too (runs p3_eau_ref and p3_eau_brume of 2026-11-29, the idle camera in a
+/// bathroom: 3 and 5 captures out of 18 black, the white wall at 0 under the
+/// hooks' glints). The memory keeps, for some seconds more, the light the
+/// room had while its window and lamps were in sight. Its cost: going into a
+/// dark room from a bright street, the room keeps some of the street's light
+/// as long.
+fn floor() -> [f32; 2] {
+    static SET: OnceLock<[f32; 2]> = OnceLock::new();
+    *SET.get_or_init(|| parse_floor(&std::env::var("VICTORY_AMBIENT_FLOOR").unwrap_or_default()))
+}
+
+fn parse_floor(set: &str) -> [f32; 2] {
+    let mut parts = set.split(',').map(|t| t.trim().parse::<f32>().ok().filter(|v| v.is_finite()));
+    let share = parts.next().flatten().filter(|v| *v > 0.0).map_or(0.0, |v| v.min(1.0));
+    let slower = parts.next().flatten().filter(|v| *v >= 1.0).unwrap_or(8.0);
+    [share, slower]
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -207,7 +237,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -217,12 +247,15 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float lowest; float slower;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
 // CELLS + 1 on where they are, from SHARES on the share of the title's own
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
+// At MEMORY, the room's light as the last seconds showed it (`floor`).
+#define MEMORY (SHARES + 25 * CELLS)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
@@ -264,6 +297,10 @@ void mean() {
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+    // The room's light: up as fast as the slow mean, down `slower` times slower.
+    float4 kept = cells[MEMORY];
+    float rate = dot(now, LUMA) > dot(kept.rgb, LUMA) ? follow : follow / slower;
+    cells[MEMORY] = float4(kept.a > 0.0 ? lerp(kept.rgb, now, rate) : now, 1.0);
 }
 #endif
 
@@ -459,7 +496,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = lerp(found, cells[CELLS].rgb, 0.2);
+    // No less than a share of the room's light (`floor`).
+    if (lowest > 0.0) found = max(found, lowest * cells[MEMORY].rgb);
+    found = found * level * open;
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -493,9 +533,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #endif
 "#;
 
-/// Bytes of the cells' buffer and of the points'.
+/// Bytes of the cells' buffer (the cells, the slow mean, where the cells are,
+/// the shares, the room's light) and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
 struct Pass {
@@ -708,14 +749,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if *said < 5 {
             *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
+            tracing::info!(?role, size = ?views.size, level, constant, floor = ?floor(), "a stand-in for the indirect light");
         }
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -725,6 +766,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    let [lowest, slower] = floor();
+    words[12] = lowest.to_bits();
+    words[13] = slower.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -732,7 +776,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -848,6 +892,56 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn floor_settings() {
+        assert_eq!(parse_floor(""), [0.0, 8.0]);
+        assert_eq!(parse_floor("0"), [0.0, 8.0]);
+        assert_eq!(parse_floor("off"), [0.0, 8.0]);
+        assert_eq!(parse_floor("nan"), [0.0, 8.0]);
+        assert_eq!(parse_floor("0.35"), [0.35, 8.0]);
+        assert_eq!(parse_floor("0.35, 16"), [0.35, 16.0]);
+        assert_eq!(parse_floor("2,0.5"), [1.0, 8.0]);
+    }
+
+    /// The mean and the raise as they act on a view of a lit room (the cells
+    /// sending out 0.5) and then, for `seconds` at 15 frames a second, of a
+    /// wall that sends out `a` of the stand-in's light and nothing of its
+    /// own: the light the room had, and the light on the wall as a share of it.
+    fn wall(lowest: f32, slower: f32, seconds: f32) -> (f32, f32) {
+        let (level, a, follow) = (0.8f32, 0.6f32, 0.04f32);
+        let (mut slow, mut kept, mut light) = (0.5f32, 0.5f32, 0.0f32);
+        let mut frame = |now: f32| {
+            slow += (now - slow) * follow;
+            let rate = if now > kept { follow } else { follow / slower };
+            kept += (now - kept) * rate;
+            let mut found = now + (slow - now) * 0.2;
+            if lowest > 0.0 {
+                found = found.max(lowest * kept);
+            }
+            found * level
+        };
+        for _ in 0..300 {
+            light = frame(0.5);
+        }
+        let room = light;
+        for _ in 0..=(seconds * 15.0) as usize {
+            light = frame(a * light);
+        }
+        (room, light / room)
+    }
+
+    /// Without the floor the wall is black in seconds; with it, it keeps a
+    /// good part of the room's light for many; in the lit room it changes
+    /// nothing.
+    #[test]
+    fn a_wall_only_the_stand_in_lights_keeps_the_rooms_light() {
+        assert!(wall(0.0, 8.0, 2.0).1 < 0.15);
+        assert!(wall(0.0, 8.0, 10.0).1 < 0.01);
+        assert!(wall(0.35, 8.0, 2.0).1 > 0.25);
+        assert!(wall(0.35, 8.0, 10.0).1 > 0.15);
+        assert_eq!(wall(0.35, 8.0, 2.0).0, wall(0.0, 8.0, 2.0).0);
     }
 
     /// The passes compile with the system's compiler and the host takes them.
