@@ -211,17 +211,20 @@ impl<B: Clone> Pool<B> {
     /// A piece of `len` bytes and the memory it lies in, and whether that
     /// part was ever used before; `make` makes a block when none has room.
     fn take(&mut self, len: u64, align: u64, now: u64, make: impl FnMut() -> Option<B>) -> Option<(Piece, B, bool)> {
-        self.take_ripe(len, align, now, Ripe::ALL, make)
+        self.take_ripe(len, align, now, Ripe::ALL, true, make)
     }
 
     /// The same from a block that is ripe, if one has room; `make` makes one
-    /// ahead too, when few are empty.
+    /// ahead too, when few are empty. Without `may_grow` ([`hold_growth`]),
+    /// only the room of the blocks there are: no block is made, and the
+    /// back-off of a failed one is not armed.
     fn take_ripe(
         &mut self,
         len: u64,
         align: u64,
         now: u64,
         ripe: Ripe,
+        may_grow: bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
@@ -252,6 +255,9 @@ impl<B: Clone> Pool<B> {
         let (i, start) = match found {
             Some(found) => found,
             None => {
+                if !may_grow {
+                    return None;
+                }
                 let memory = self.grow(now, &mut make)?;
                 let i = self.add(memory, ripe.started);
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
@@ -266,6 +272,7 @@ impl<B: Clone> Pool<B> {
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(BLOCK)).count();
             if empty < ripe.ahead
+                && may_grow
                 && let Some(memory) = self.grow(now, &mut make)
             {
                 self.add(memory, ripe.started);
@@ -357,6 +364,36 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Set while [`hold_growth`]'s guard lives on this thread.
+    static GROWTH_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While the guard lives, a texture made on this thread is cut only from the
+/// free room of the texture blocks there are: no block is made for it, and
+/// no texture of its own is made outside them
+/// (`crate::resource::host_texture_as`). The texture pass makes copies so
+/// past the card's line (`draw.rs`): the card's memory in use stays what it
+/// is, and the room the blocks hold, which counts as used already, serves
+/// the textures that wait instead of staying empty.
+pub(crate) fn hold_growth() -> GrowthHeld {
+    GrowthHeld(GROWTH_HELD.replace(true))
+}
+
+/// Whether a [`hold_growth`] guard lives on this thread.
+pub(crate) fn growth_held() -> bool {
+    GROWTH_HELD.get()
+}
+
+/// [`hold_growth`]'s guard: what was before comes back when it goes.
+pub(crate) struct GrowthHeld(bool);
+
+impl Drop for GrowthHeld {
+    fn drop(&mut self) {
+        GROWTH_HELD.set(self.0);
+    }
+}
 
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
@@ -668,7 +705,8 @@ pub(crate) unsafe fn texture(
         return None;
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let may_grow = !growth_held();
+    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), may_grow, || {
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -831,7 +869,7 @@ mod tests {
             Some(made.get())
         };
         let at = |started, finished| Ripe { started, finished, ahead: 2 };
-        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, make).unwrap().1;
+        let take = |pool: &mut Pool<u64>, ripe| pool.take_ripe(BLOCK / 2, 65536, 0, ripe, true, make).unwrap().1;
         // Nothing runs: at once, and two are made ahead, one a time.
         assert_eq!(take(&mut pool, at(0, 0)), 1);
         assert_eq!(made.get(), 2);
@@ -847,12 +885,63 @@ mod tests {
         assert_eq!(take(&mut pool, at(7, 4)), 4);
         assert_eq!(take(&mut pool, at(7, 5)), 4);
         // A whole block's worth too.
-        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), make).unwrap().1, 5);
+        assert_eq!(pool.take_ripe(BLOCK, 65536, 0, at(8, 7), true, make).unwrap().1, 5);
         // Off: the first with room, whatever its age, none ahead.
         let n = made.get();
         assert_eq!(pool.take(BLOCK / 2, 65536, 0, make).unwrap().1, 6);
         assert_eq!(made.get(), n);
         assert!(pool.take(BLOCK, 65536, 0, make).is_none());
+    }
+
+    /// Without growth (`hold_growth`): the free room of the blocks there
+    /// are, never a new block, made ahead or for the piece, and no back-off
+    /// armed for the growth that follows.
+    #[test]
+    fn without_growth_only_the_room_of_the_blocks_there_are() {
+        let mut pool: Pool<u64> = Pool::new(SPARE_KEPT);
+        let made = std::cell::Cell::new(0);
+        let make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let ahead = Ripe { started: 0, finished: 0, ahead: 2 };
+        // No block yet: nothing, and none made.
+        assert!(pool.take_ripe(BLOCK / 4, 65536, 0, ahead, false, make).is_none());
+        assert_eq!(made.get(), 0);
+        // One block, a quarter of it taken: the rest is there without growth.
+        let (first, _, _) = pool.take_ripe(BLOCK / 4, 65536, 0, Ripe::ALL, true, make).unwrap();
+        assert_eq!(made.get(), 1);
+        let (second, block, again) = pool.take_ripe(BLOCK / 4, 65536, 0, ahead, false, make).unwrap();
+        assert_eq!((second.block, block, again), (first.block, 1, false));
+        // None made ahead, though fewer are empty than `ahead` asks for.
+        assert_eq!(made.get(), 1);
+        let (_third, _, _) = pool.take_ripe(BLOCK / 4, 65536, 0, Ripe::ALL, false, make).unwrap();
+        let (_fourth, _, _) = pool.take_ripe(BLOCK / 4, 65536, 0, Ripe::ALL, false, make).unwrap();
+        // Full: nothing more without growth, and no block made.
+        assert!(pool.take_ripe(65536, 65536, 0, Ripe::ALL, false, make).is_none());
+        assert_eq!((made.get(), pool.blocks()), (1, 1));
+        // Growth is not held back by that: the next block at once.
+        assert!(pool.take_ripe(65536, 65536, 0, Ripe::ALL, true, make).is_some());
+        assert_eq!((made.get(), pool.blocks()), (2, 2));
+    }
+
+    #[test]
+    fn growth_is_held_while_the_guard_lives() {
+        assert!(!growth_held());
+        {
+            let _outer = hold_growth();
+            assert!(growth_held());
+            {
+                let _inner = hold_growth();
+                assert!(growth_held());
+            }
+            // The outer one still lives.
+            assert!(growth_held());
+        }
+        assert!(!growth_held());
+        // Another thread has its own.
+        let _held = hold_growth();
+        assert!(!std::thread::spawn(growth_held).join().unwrap());
     }
 
     /// A pooled texture's piece comes back when its last reference goes, not

@@ -9605,9 +9605,12 @@ impl Meter {
                     tracing::info!(
                         "the texture queue's room: {used} MB in use - {blocks} MB free in texture blocks + {buffers} MB kept for \
                          card copies of title buffers + {targets} MB kept for render targets = {weighed} MB against a line of \
-                         {line} MB ({:.1} % of a budget of {budget} MB): {}",
+                         {line} MB ({:.1} % of a budget of {budget} MB): {}; since the start, past the line, {} new textures \
+                         made in the free room of the texture blocks and {} slots of textures made already",
                         line as f64 * 100.0 / budget.max(1) as f64,
-                        if weighed < line { "room" } else { "no room, new textures wait" }
+                        if weighed < line { "room" } else { "no room, new textures wait" },
+                        crate::draw::HEAP_TEXTURES_FROM_BLOCKS[0].load(Ordering::Relaxed),
+                        crate::draw::HEAP_TEXTURES_FROM_BLOCKS[1].load(Ordering::Relaxed)
                     );
                 }
                 let [looks, mapped, same, staged, all, made, views] =

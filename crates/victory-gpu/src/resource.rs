@@ -1720,7 +1720,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            // Past the card's line only the room of the blocks there are was
+            // asked for (`crate::pool::hold_growth`): none there now is no
+            // refusal, the texture is asked for again later.
+            if !crate::pool::growth_held() {
+                r.host.refused.store(true, Relaxed);
+            }
             return None;
         };
         let twin = twin_texture(&r.desc, &texture);
@@ -2767,6 +2772,11 @@ fn host_texture_as(
             format!("texture {}x{} f{} flags {:#x} (in a block)", d.width, d.height, d.format, d.flags)
         });
         return Some(t);
+    }
+    // Past the card's line (`crate::pool::hold_growth`): the blocks' room
+    // only, no texture with memory of its own.
+    if crate::pool::growth_held() {
+        return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {

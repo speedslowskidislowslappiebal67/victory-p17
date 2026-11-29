@@ -948,6 +948,31 @@ fn reupload_when_full() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
 }
 
+/// While the card had no room for new textures, since the start: slots
+/// whose new texture's host copy was made in the free room of the texture
+/// blocks, and slots of a texture whose host copy was made already (for
+/// another slot), which take no room.
+pub(crate) static HEAP_TEXTURES_FROM_BLOCKS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether a new texture's host copy may take the free room of the texture
+/// blocks there are while the card has no room for new ones
+/// (`VICTORY_TEXTURE_FILL_BLOCKS=0`: no, held back as before).
+fn fill_blocks_when_full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_FILL_BLOCKS").is_none_or(|v| v != "0"))
+}
+
+/// The title texture a slot's view shows, the one whose host copy the pass
+/// makes for it (a placed view's texture object, as `placed_texture` gives
+/// it); `None` for a buffer's view or another kind.
+fn texture_of_view(view: &View) -> Option<This> {
+    let placed = crate::descriptor::host::placed_texture(view);
+    match placed.as_ref().unwrap_or(view) {
+        &View::Shader(object, _) if crate::resource::buffer_bytes(object as This).is_none() => Some(object as This),
+        _ => None,
+    }
+}
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -3209,6 +3234,10 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
+        // Host copies the free room of the texture blocks had no place for in
+        // this pass (below: past the line); past 64, the rest are held back
+        // without asking (each ask is a driver call and a walk of the blocks).
+        let mut blocks_without_place = 0u32;
         let baking = crate::texture::BAKING.get();
         before(0, || {
             // Room again: the slots held back while the card was full are
@@ -3472,10 +3501,32 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // Past the line, a new texture's host copy may still take the
+            // free room of the texture blocks there are, which counts as used
+            // already: made below, after the commit gate, under
+            // `crate::pool::hold_growth` (no new block, no texture with
+            // memory of its own, not marked refused), and the slot then goes
+            // on as with room; none there, it is held back as before. Without
+            // it a texture waited as long as the card stayed past the line,
+            // minutes in a busy scene, its slot null (black) all that time,
+            // while 650 to 870 MB of the blocks stayed free (the user's game
+            // of 29/11 00:52-01:24: past the line 97 % of the time, the
+            // oldest due texture 382 s old). Only textures: a buffer's card
+            // copy is held back as before.
+            // `VICTORY_TEXTURE_FILL_BLOCKS=0`: held back at once, as before.
+            let mut from_blocks = None;
             if !room {
                 let has_its_texture = reupload_when_full()
                     && rest(1, || heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle)));
-                if !has_its_texture {
+                if !has_its_texture
+                    && fill_blocks_when_full()
+                    && blocks_without_place < 64
+                    && !crate::residency::shared_tight()
+                    && crate::pool::texture_room() > 0
+                {
+                    from_blocks = held.as_ref().and_then(texture_of_view);
+                }
+                if !has_its_texture && from_blocks.is_none() {
                     refused += 1;
                     outcome(slot_outcome::HELD);
                     if full_card_pass() {
@@ -3491,13 +3542,15 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
-                    tracing::info!(
-                        so_far = n,
-                        slot = index,
-                        "a texture already on the card is brought up to date although the card has no room for new ones"
-                    );
+                if has_its_texture {
+                    let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            slot = index,
+                            "a texture already on the card is brought up to date although the card has no room for new ones"
+                        );
+                    }
                 }
             }
             // Gate new host texture creation / staging on commit reserve after
@@ -3506,6 +3559,41 @@ impl State {
             if !rest(6, || crate::residency::admit_texture_pass(required)) {
                 served = false;
                 break;
+            }
+            // Past the line (above): the new texture's host copy from the
+            // free room of the blocks alone, made now as it would be below
+            // with room; none there, held back as above.
+            if let Some(texture) = from_blocks {
+                // (One made already, for another slot of it: no room taken.)
+                let had = crate::resource::made_copy(texture).is_some();
+                let made = had || {
+                    let _growth = crate::pool::hold_growth();
+                    timed(5, || crate::resource::host_resource(texture).is_some())
+                };
+                if !made {
+                    blocks_without_place += 1;
+                    refused += 1;
+                    outcome(slot_outcome::HELD);
+                    if full_card_pass() {
+                        tells.tell(index, write, Told::Held(frame + most));
+                        if refused > 1024 {
+                            break;
+                        }
+                    } else if refused > 256 {
+                        break;
+                    }
+                    continue;
+                }
+                let n = HEAP_TEXTURES_FROM_BLOCKS[usize::from(had)].fetch_add(1, Ordering::Relaxed) + 1;
+                if !had && (n == 1 || n.is_multiple_of(500)) {
+                    tracing::info!(
+                        so_far = n,
+                        slots_of_a_copy_made_already = HEAP_TEXTURES_FROM_BLOCKS[1].load(Ordering::Relaxed),
+                        slot = index,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        "a new texture is made in the free room of the texture blocks although the card has no room for new ones"
+                    );
+                }
             }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
