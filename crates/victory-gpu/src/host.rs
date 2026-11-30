@@ -485,7 +485,7 @@ fn memory_line(now: u64) {
     }
     let Some(host) = host() else { return };
     let [card_budget, card_used, shared_budget, shared_used] = host.video_memory().unwrap_or_default().map(|b| b >> 20);
-    let [copies, copy_bytes, windows, window_bytes, _, _] = crate::shadow::memory();
+    let [copies, copy_bytes, windows, window_bytes, snapshots, snapshot_bytes] = crate::shadow::memory();
     let [texture_mb, staging_mb] = crate::pool::memory();
     let alive = |i: usize| ALIVE[i].load(Ordering::Relaxed);
     let (free, commit) = ram_and_commit().unwrap_or_default();
@@ -502,6 +502,14 @@ fn memory_line(now: u64) {
         alive(7) >> 20,
         free >> 20,
         commit >> 20,
+    );
+    // Kept for reuse, not printed before: the host lists alive (two command
+    // allocators each, which keep the memory of their longest recording) and
+    // the snapshot buffers of the pool (`crate::shadow::give_back`).
+    tracing::info!(
+        "memory, kept for reuse: {} host lists alive; snapshot pool {snapshots} buffers ({} MB)",
+        alive(0),
+        snapshot_bytes >> 20,
     );
     let (held, cover, asked) = crate::shadow::window_census();
     let [alone, others, quiet, old, running, rootless, never, undrawn] =
