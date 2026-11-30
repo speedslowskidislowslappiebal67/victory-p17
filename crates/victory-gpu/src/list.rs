@@ -309,6 +309,20 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+/// How many host lists are kept idle: `IDLE_MOST.0`, or while the PC's
+/// memory is short (`crate::residency::pressured`) `VICTORY_LIST_IDLE_PRESSED`
+/// (512, as always, unless set; never more). A list's two command allocators
+/// keep the memory of its longest recording until the list is dropped.
+#[cfg(windows)]
+fn idle_most() -> usize {
+    static PRESSED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let pressed = *PRESSED.get_or_init(|| {
+        let set = std::env::var("VICTORY_LIST_IDLE_PRESSED").ok().and_then(|v| v.trim().parse::<usize>().ok());
+        set.map_or(IDLE_MOST.0, |n| n.min(IDLE_MOST.0))
+    });
+    if crate::residency::pressured() { pressed } else { IDLE_MOST.0 }
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -348,7 +362,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -356,7 +370,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
