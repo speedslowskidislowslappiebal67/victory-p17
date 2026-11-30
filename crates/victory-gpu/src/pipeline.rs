@@ -432,6 +432,14 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Whether one of the shaders of title pipeline `this` has its hash (as the
+/// first-bind lines write it) in `hashes`: for the switches that name
+/// programs (`crate::draw`'s `VICTORY_BARRIER_BEFORE`).
+#[cfg(windows)]
+pub(crate) fn has_shader_in(this: This, hashes: &[String]) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| hashes.contains(&s.hash))
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {

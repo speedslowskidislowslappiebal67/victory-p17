@@ -7439,6 +7439,30 @@ impl HostList {
         }
     }
 
+    /// A host copy other than `not` in which shaders of the list were said
+    /// to write ([`HostList::defer_gpu_write`]) bytes of title memory
+    /// `[address, address + len)`, looking at the list's last `most` steps:
+    /// for `VICTORY_INDIRECT_ARGS_CHECK` (`crate::draw`). Writes left on the
+    /// card without a declaration (`VICTORY_WC_NO_BACK`, in place) are not
+    /// seen.
+    pub(crate) fn written_elsewhere(
+        &self,
+        not: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+        most: usize,
+    ) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        let deferred = self.deferred();
+        deferred.copies.iter().rev().take(most).find_map(|step| match step {
+            Step::GpuWrite(shadow, at, n)
+                if !std::sync::Arc::ptr_eq(shadow, not) && crate::draw::overlaps((*at, *n), (address, len)) =>
+            {
+                Some(shadow.clone())
+            }
+            _ => None,
+        })
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until

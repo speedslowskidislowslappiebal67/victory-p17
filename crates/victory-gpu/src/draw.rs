@@ -461,6 +461,112 @@ fn batches() -> u8 {
     })
 }
 
+/// Shader hashes before whose dispatches every earlier shader write is
+/// waited for (`VICTORY_BARRIER_BEFORE`: hashes as the first-bind lines
+/// write them, comma-separated; none by default). For telling a missing
+/// order between two passes from a fault in the programs: the title's
+/// barriers come through as the title records them (`list.rs` `barrier`),
+/// and a dispatch records no wait of its own. The water's tiles (run n23 of
+/// 2026-11-30, dark blocks on open water): `GenerateTiles`
+/// (1aa247ed3653b616) adds to the counts and marks that `ClearTiles`
+/// (bf111839da8168bc) has just reset. Indirect dispatches are not
+/// concerned: their clamp pass waits already (`crate::indirect`).
+fn barrier_before() -> &'static [String] {
+    static SET: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SET.get_or_init(|| parse_hashes(std::env::var("VICTORY_BARRIER_BEFORE").ok().as_deref()))
+}
+
+/// [`barrier_before`]'s hashes from the switch's value: 16 hexadecimal
+/// digits each, in any case. Pure, for testing.
+fn parse_hashes(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+/// [`barrier_before`]: the wait, before a dispatch of title pipeline
+/// `pipeline`, if one of its shaders is named.
+fn wait_before(list: &HostList, pipeline: This) {
+    let named = barrier_before();
+    if named.is_empty() || !crate::pipeline::has_shader_in(pipeline, named) {
+        return;
+    }
+    // (`once!` is defined further down the file.)
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!("VICTORY_BARRIER_BEFORE: every earlier shader write waited for before the named programs' dispatches");
+    });
+    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+    // SAFETY: an open list; the barrier names no resource.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
+}
+
+/// Whether indirect arguments are looked for in the host copy that shaders
+/// of the same list were said to write them in, when the lookup by their
+/// range found another copy (`VICTORY_INDIRECT_ARGS_CHECK`): unset or `0`
+/// no; `1` such arguments are logged (32 addresses at most), `use` they
+/// are also read from the copy that was written. The other copy is
+/// brought up to date from title memory at submission, before the
+/// shaders have run: it holds the counts of an earlier frame.
+fn args_check() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| args_check_mode(std::env::var("VICTORY_INDIRECT_ARGS_CHECK").ok().as_deref()))
+}
+
+/// [`args_check`]'s mode from the switch's value. Pure, for testing.
+fn args_check_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("use") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether two ranges (start, bytes) share a byte.
+pub(crate) fn overlaps(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.0.saturating_add(b.1) && b.0 < a.0.saturating_add(a.1)
+}
+
+/// [`args_check`]: the host copy the arguments `[arguments, arguments +
+/// len)` of `program`'s indirect dispatch are read from: `found`, or the
+/// one the list's shaders were said to write them in.
+fn args_elsewhere(
+    list: &HostList,
+    found: std::sync::Arc<crate::shadow::Shadow>,
+    (arguments, len): (u64, u64),
+    program: &str,
+    mode: u8,
+) -> std::sync::Arc<crate::shadow::Shadow> {
+    let Some(other) = list.written_elsewhere(&found, arguments as usize, len as usize, 8192) else {
+        return found;
+    };
+    let holds = other.offset_in(arguments).is_some() && other.left(arguments) >= len;
+    let used = mode == 2 && holds;
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    static SEEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 32 && !seen.contains(&arguments) {
+        seen.push(arguments);
+        let ((fs, fl), (os, ol)) = (found.span(), other.span());
+        tracing::warn!(
+            program,
+            arguments = format_args!("{arguments:#x}"),
+            len,
+            found = format_args!("{fs:#x}+{fl:#x}"),
+            written_in = format_args!("{os:#x}+{ol:#x}"),
+            holds,
+            used,
+            times,
+            "indirect arguments found in another host copy than the one this list's shaders wrote them in (VICTORY_INDIRECT_ARGS_CHECK)"
+        );
+    }
+    if used { other } else { found }
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -4058,6 +4164,9 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // Earlier shader writes first, if the program is named
+        // (`VICTORY_BARRIER_BEFORE`).
+        wait_before(list, self.pipeline as This);
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
@@ -5453,6 +5562,12 @@ impl State {
             why("arguments outside title buffers");
             return false;
         };
+        // Written in another host copy by this list's shaders
+        // (`VICTORY_INDIRECT_ARGS_CHECK`).
+        let args = match args_check() {
+            0 => args,
+            mode => args_elsewhere(list, args, (arguments, len), &p.name, mode),
+        };
         let counter = match count {
             Some(at) => match crate::shadow::find_any(at, 4) {
                 Some(s) => Some((s, at)),
@@ -6311,5 +6426,46 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::{args_check_mode, overlaps, parse_hashes};
+
+    /// `VICTORY_BARRIER_BEFORE`: hashes of 16 hexadecimal digits in any
+    /// case, spaces around them; anything else is no hash.
+    #[test]
+    fn barrier_before_reads_hashes() {
+        assert!(parse_hashes(None).is_empty());
+        assert!(parse_hashes(Some("")).is_empty());
+        assert_eq!(
+            parse_hashes(Some("1aa247ed3653b616, A1BF269D5B19F025 ,xyz,123,1aa247ed3653b61")),
+            vec!["1aa247ed3653b616".to_owned(), "a1bf269d5b19f025".to_owned()]
+        );
+    }
+
+    /// `VICTORY_INDIRECT_ARGS_CHECK`: off unless `1` (logged) or `use`.
+    #[test]
+    fn args_check_modes() {
+        assert_eq!(args_check_mode(None), 0);
+        assert_eq!(args_check_mode(Some("0")), 0);
+        assert_eq!(args_check_mode(Some("1")), 1);
+        assert_eq!(args_check_mode(Some(" use ")), 2);
+        assert_eq!(args_check_mode(Some("yes")), 0);
+    }
+
+    /// Ranges (start, bytes) that share a byte overlap; ranges that touch,
+    /// and empty ones, do not.
+    #[test]
+    fn ranges_overlap() {
+        // The water's two records: 12 bytes at 0 and at 32 of one buffer.
+        assert!(overlaps((0, 12), (0, 64)));
+        assert!(overlaps((32, 12), (0, 64)));
+        assert!(overlaps((0, 12), (8, 4)));
+        assert!(!overlaps((0, 12), (12, 4)));
+        assert!(!overlaps((16, 4), (0, 16)));
+        assert!(!overlaps((0, 0), (0, 4)));
+        assert!(overlaps((usize::MAX - 4, 4), (usize::MAX - 2, 8)));
     }
 }
