@@ -490,7 +490,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -502,6 +502,11 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    water_lamps(
+        std::env::var("VICTORY_WATER_LAMPS").ok().as_deref(),
+        &c.digest,
+        &mut native.code,
+    );
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -600,6 +605,82 @@ const WATER_LIGHT: [[u8; 16]; 2] = [
     [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90],
     [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6],
 ];
+
+/// The water's tile classes (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`, GTA VI
+/// 1.0.2.1; `victory-gpu` names it 1aa247ed3653b616) by container digest. It puts each tile of
+/// water in one of two lists: tiles whose light clusters hold no lamp, for the plain tiled light
+/// ([`WATER_LIGHT`]`[0]`), and the others, for the one with lamps ([`WATER_LIGHT`]`[1]`).
+#[rustfmt::skip]
+const WATER_TILES: [u8; 16] = [0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4];
+
+/// `VICTORY_WATER_LAMPS` (in the shader cache's key): the tiles of water near a lamp, which the
+/// tiled light with lamps ([`WATER_LIGHT`]`[1]`) leaves black on this host, in the wave-wide and
+/// the paired forms alike (runs p6_eau_bateau and n3_p7b_eau_bateau, 2026-11-29: rows of black
+/// tiles along the far shore, dark "wings" beside a boat's hull; the plain program's tiles are
+/// right). The console code is changed before it is translated, one word, only if it is the one
+/// expected there:
+/// - `0`: the tile classes put every tile in the list without lamps (at 0x6a0,
+///   `v_cmpx_eq_u32 exec, 0, v10` becomes `v_cmpx_le_u32 exec, 0, v10`, true in every lane): the
+///   plain program lights them all and the one with lamps runs no group. The water keeps its own
+///   light; the lamps' glow in it is lost.
+/// - `loop-off` (a test): the program with lamps skips its lamp loop (at 0x2be8,
+///   `v_cmpx_le_f32 exec, v98, v99` becomes `v_cmpx_lt_f32 exec, v98, v98`, false in every
+///   lane: the branch the console takes when no lane is near a lamp, its lamp sums already 0).
+///   If the black tiles go, the fault is in that loop.
+///
+/// Anything else: as the title has it. (Found by an offline analysis of the programs' code,
+/// logs\analyse_eau of 2026-11-30.)
+fn water_lamps(set: Option<&str>, digest: &[u8; 16], code: &mut [u8]) -> bool {
+    let (at, was, now): (usize, u32, u32) = match set {
+        Some("0") if *digest == WATER_TILES => (0x6a0, 0x7DA4_1480, 0x7DA6_1480),
+        Some("loop-off") if *digest == WATER_LIGHT[1] => (0x2be8, 0x7C26_C762, 0x7C22_C562),
+        _ => return false,
+    };
+    match code.get_mut(at..at + 4) {
+        Some(word) if *word == was.to_le_bytes() => {
+            word.copy_from_slice(&now.to_le_bytes());
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn water_lamps_changes_only_the_expected_word() {
+    // (Followed by `s_endpgm`, where decoding stops.)
+    let name = |word: u32| {
+        let code: Vec<u8> = [word, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::gfx10::decode(&code).unwrap()[0].name()
+    };
+    // The words are the compares said, and the translator knows them.
+    assert_eq!(name(0x7DA4_1480), Some("v_cmpx_eq_u32"));
+    assert_eq!(name(0x7DA6_1480), Some("v_cmpx_le_u32"));
+    assert_eq!(name(0x7C26_C762), Some("v_cmpx_le_f32"));
+    assert_eq!(name(0x7C22_C562), Some("v_cmpx_lt_f32"));
+    let mut tiles = vec![0xbf_u8; 0x6a8];
+    tiles[0x6a0..0x6a4].copy_from_slice(&0x7DA4_1480u32.to_le_bytes());
+    let before = tiles.clone();
+    // Unset, another value, another program, or the other change: nothing.
+    assert!(!water_lamps(None, &WATER_TILES, &mut tiles));
+    assert!(!water_lamps(Some("1"), &WATER_TILES, &mut tiles));
+    assert!(!water_lamps(Some("0"), &WATER_LIGHT[1], &mut tiles));
+    assert!(!water_lamps(Some("loop-off"), &WATER_TILES, &mut tiles));
+    assert_eq!(tiles, before);
+    // The tile classes: that word alone.
+    assert!(water_lamps(Some("0"), &WATER_TILES, &mut tiles));
+    assert_eq!(tiles[0x6a0..0x6a4], 0x7DA6_1480u32.to_le_bytes());
+    assert_eq!(tiles[..0x6a0], before[..0x6a0]);
+    assert_eq!(tiles[0x6a4..], before[0x6a4..]);
+    // Not twice, and not code too short or with another word there.
+    assert!(!water_lamps(Some("0"), &WATER_TILES, &mut tiles));
+    assert!(!water_lamps(Some("0"), &WATER_TILES, &mut [0u8; 0x6a2]));
+    // The lamp loop's test (`loop-off`).
+    let mut lamps = vec![0u8; 0x2bf0];
+    lamps[0x2be8..0x2bec].copy_from_slice(&0x7C26_C762u32.to_le_bytes());
+    assert!(water_lamps(Some("loop-off"), &WATER_LIGHT[1], &mut lamps));
+    assert_eq!(lamps[0x2be8..0x2bec], 0x7C22_C562u32.to_le_bytes());
+}
 
 /// Programs that take the paired form ([`paired_fallback`]) before any other on a host of
 /// 32-lane waves, by container digest, and the usual way if it refuses them (GTA VI 1.0.2.1;
