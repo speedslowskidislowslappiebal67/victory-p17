@@ -1363,13 +1363,25 @@ fn snapshots_kept() -> usize {
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
+    // While the PC's memory is short (`crate::residency::pressured`):
+    // `VICTORY_SNAPSHOT_POOL_PRESSED_MB` (512, as always, unless set). A
+    // buffer of the pool that Windows wrote out to the disk is read back
+    // from it when it is used again.
+    static PRESSED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let pressed = *PRESSED.get_or_init(|| {
+        std::env::var("VICTORY_SNAPSHOT_POOL_PRESSED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(KEPT, |mb| mb.saturating_mul(1 << 20).min(KEPT))
+    });
+    let most = if crate::residency::pressured() { pressed } else { KEPT };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > most {
             break;
         }
         kept += 1;
