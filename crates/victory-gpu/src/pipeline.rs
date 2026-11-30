@@ -148,7 +148,8 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let pairs = pairs_only(&self.hash);
+                let done = translate(&self.container, pairs);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -168,6 +169,7 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        pairs_only = pairs,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
@@ -196,8 +198,48 @@ impl Shader {
     }
 }
 
+/// Shader hashes (as the first-bind lines write them, comma-separated; none by default)
+/// translated with the paired form asked first (`VICTORY_WAVE_PAIRS_ONLY`): a console wave64
+/// compute program on a host of 32-lane waves then gets one host thread for its lanes n and
+/// n + 32, without the group barriers two host waves meet at
+/// (`victory_shader::emit::with_wave_pairs`), or its usual form where that one refuses it
+/// (stderr: `WAVE64-PAIRS-ONLY ...`). For the two list builders that take the form "without
+/// skips" (two host waves of 32 per console wave, meeting through LDS): the clouds'
+/// `CS_SortRayTiles` (a1bf269d5b19f025, four console waves a group) and the water's
+/// `CS_TransmissionVolumetrics_GenerateTiles` (1aa247ed3653b616): the sky's blue and pale
+/// squares and the water's dark tiles (logs\analyse_eau5, 2026-11-30). Their translations
+/// skip the shader cache, whose key does not hold this switch.
 #[cfg(windows)]
-fn translate(container: &[u8]) -> Result<Translated, String> {
+fn pairs_only(hash: &str) -> bool {
+    static SET: OnceLock<Vec<String>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = parse_pairs_only(std::env::var("VICTORY_WAVE_PAIRS_ONLY").ok().as_deref());
+        if !set.is_empty() {
+            tracing::warn!(
+                hashes = ?set,
+                "VICTORY_WAVE_PAIRS_ONLY: these programs are translated with the paired form asked first, outside the shader cache"
+            );
+        }
+        set
+    })
+    .iter()
+    .any(|h| h == hash)
+}
+
+/// [`pairs_only`]'s hashes from the switch's value: 16 hexadecimal digits each, in any case.
+/// Pure, for testing.
+#[cfg(windows)]
+fn parse_pairs_only(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+#[cfg(windows)]
+fn translate(container: &[u8], pairs: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -206,7 +248,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    // (`VICTORY_WAVE_PAIRS_ONLY`: not from the shader cache, whose key does not hold the switch)
+    let host = if pairs {
+        victory_shader::emit::with_wave_pairs(true, || victory_shader::emit::translate(container))
+            .map_err(|e| e.to_string())?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -826,6 +874,17 @@ mod tests {
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
             ["0123456789abcdef", "0011223344556677"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pairs_only_takes_full_hashes_only() {
+        assert!(super::parse_pairs_only(None).is_empty());
+        assert!(super::parse_pairs_only(Some(" , ")).is_empty());
+        assert_eq!(
+            super::parse_pairs_only(Some(" A1BF269D5B19F025, 1aa247ed3653b61, xyz,1aa247ed3653b616 ")),
+            ["a1bf269d5b19f025", "1aa247ed3653b616"]
         );
     }
 
