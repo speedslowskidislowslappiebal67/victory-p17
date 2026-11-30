@@ -2420,6 +2420,11 @@ fn rehash_runs() -> bool {
 /// hashed, and compare passes after the lists.
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the last frame-rate line, of the compare passes over 1,024 pieces
+/// (64 MiB) or more: the passes, their pieces, and the passes over ranges
+/// only looked at (`picked`).
+static CARD_WIDE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Whether what shaders wrote to copies in the card's memory is merged
 /// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
 /// default). The pieces the card's compare found differing come down in
@@ -4810,6 +4815,11 @@ impl Host {
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        if r.span.pieces >= 1024 {
+                            CARD_WIDE[0].fetch_add(1, Ordering::Relaxed);
+                            CARD_WIDE[1].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                            CARD_WIDE[2].fetch_add(u64::from(r.picked), Ordering::Relaxed);
+                        }
                     }
                     list.Close()?;
                     list.cast()
@@ -9534,6 +9544,7 @@ impl Meter {
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [wide, wide_pieces, wide_looked] = [0, 1, 2].map(|i| CARD_WIDE[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if passes + compares + wc_left > 0.0 {
                 tracing::info!(
@@ -9541,6 +9552,12 @@ impl Meter {
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+            if wide > 0.0 {
+                tracing::info!(
+                    "compare passes over 64 MiB or more per frame: {wide:.1}, over {wide_pieces:.0} pieces of 64 KiB \
+                     ({wide_looked:.1} of these passes over ranges only looked at)"
                 );
             }
         }
