@@ -615,6 +615,10 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line: the submissions refused (`DONE[3]`), by
+/// reason; also without `diagnostics` (some 0.2 a frame at the night bar).
+static WHY: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -678,6 +682,13 @@ impl Host {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
+                {
+                    let mut w = WHY.lock().unwrap_or_else(|e| e.into_inner());
+                    match w.iter_mut().find(|(s, _)| *s == why) {
+                        Some(e) => e.1 += 1,
+                        None => w.push((why, 1)),
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 refused(why);
                 let _ = why;
@@ -913,6 +924,11 @@ pub(super) fn log(frames: f64) {
         d[2] / 1024.0,
         d[3],
     );
+    let why = std::mem::take(&mut *WHY.lock().unwrap_or_else(|e| e.into_inner()));
+    if !why.is_empty() {
+        let said: Vec<String> = why.iter().map(|(s, n)| format!("{:.2} {s}", *n as f64 / frames)).collect();
+        tracing::info!("submissions refused per frame, by reason (VICTORY_CARD_STEPS): {}", said.join("; "));
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
