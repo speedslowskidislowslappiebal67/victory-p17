@@ -5,6 +5,12 @@
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
 fn cpu_sets() -> Vec<(u32, u8)> {
+    sets_of_cores().into_iter().map(|(id, _, class)| (id, class)).collect()
+}
+
+/// [`cpu_sets`] with the core each set is a processor of: id, the core's
+/// index, efficiency class.
+fn sets_of_cores() -> Vec<(u32, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +30,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.CoreIndex, set.EfficiencyClass));
         }
         at += info.Size as usize;
     }
@@ -67,6 +73,88 @@ pub(crate) fn keep_helper_on_fast_cores(what: &str) {
 /// a frame waits for.
 pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
+}
+
+/// Whether the submitting thread is given a core of its own
+/// (`VICTORY_SUBMIT_CORE=1`; off by default): [`keep_own_core`].
+fn own_core_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_CORE").is_some_and(|v| v == "1"))
+}
+
+/// Of the processor sets `sets` (id, core, class): those of the core given
+/// to one thread alone, and all the others. The last core of those with the
+/// most sets (two where a core runs two threads at once): the first takes
+/// most of the system's interrupts. None on a processor with two kinds of
+/// cores (the fast ones are asked for by [`ask`]) or with fewer than four.
+fn one_core(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let class = sets.first()?.2;
+    if sets.iter().any(|s| s.2 != class) {
+        return None;
+    }
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.1).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 4 {
+        return None;
+    }
+    let count = |core: u8| sets.iter().filter(|s| s.1 == core).count();
+    let most = cores.iter().map(|&c| count(c)).max()?;
+    let core = *cores.iter().rev().find(|&&c| count(c) == most)?;
+    let (mine, rest): (Vec<&(u32, u8, u8)>, Vec<&(u32, u8, u8)>) = sets.iter().partition(|s| s.1 == core);
+    Some((mine.iter().map(|s| s.0).collect(), rest.iter().map(|s| s.0).collect()))
+}
+
+/// Gives the calling thread, the submitting one, a core of its own where
+/// [`own_core_on`]: it is asked to run on that core's processors, and every
+/// other thread of the process that asks for none of its own (the title's
+/// with `VICTORY_TITLE_AFFINITY=0`, those that translate lists, our
+/// helpers) to keep off them.
+///
+/// Why: each of the six cores of a Ryzen 5 5600 runs two threads. At the bar
+/// at night (runs v1, n26 of 30/11) our threads kept some six of its twelve
+/// processors busy and the title's more, and nothing kept the others off
+/// the core of the submitting thread, which every frame waits for: 60-63 ms
+/// of work a frame of its own, the card idle behind it 10-15 ms. Two threads
+/// on one core each run slower than one alone. (A selection of processors is
+/// a preference the scheduler keeps unless nothing of it is free.)
+pub(crate) fn keep_own_core(what: &str) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets,
+    };
+    if !own_core_on() {
+        return;
+    }
+    let sets = sets_of_cores();
+    let Some((mine, rest)) = one_core(&sets) else {
+        tracing::warn!(
+            what,
+            sets = sets.len(),
+            "no core of its own for the thread (VICTORY_SUBMIT_CORE=1): it needs four cores of one kind at least"
+        );
+        return;
+    };
+    // SAFETY: our own thread and a list of the system's own set ids.
+    if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), mine.as_ptr(), mine.len() as u32) } == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be given a core of its own (VICTORY_SUBMIT_CORE=1)");
+        return;
+    }
+    // SAFETY: our own process and a list of the system's own set ids.
+    let others = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) } != 0;
+    if others {
+        tracing::info!(
+            what,
+            sets = ?mine,
+            others = rest.len(),
+            "the thread has a core of its own, the process's other threads are kept off it (VICTORY_SUBMIT_CORE=1)"
+        );
+    } else {
+        tracing::warn!(
+            what,
+            error = %std::io::Error::last_os_error(),
+            "the thread runs on a core of its own, but the process's other threads could not be kept off it (VICTORY_SUBMIT_CORE=1)"
+        );
+    }
 }
 
 /// The priority our own threads that a frame waits for, and those they share
@@ -170,5 +258,45 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    /// Six cores of two threads each, as a Ryzen 5 5600 shows them.
+    fn six_by_two() -> Vec<(u32, u8, u8)> {
+        (0..12u32).map(|i| (256 + i, (i - i % 2) as u8, 0)).collect()
+    }
+
+    #[test]
+    fn the_last_core_is_kept_for_one_thread_and_the_rest_for_the_others() {
+        let (mine, rest) = one_core(&six_by_two()).unwrap();
+        assert_eq!(mine, [266, 267]);
+        assert_eq!(rest, (256..266).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn a_core_with_two_threads_goes_before_one_with_one() {
+        let mut sets = six_by_two();
+        sets.retain(|s| s.0 != 267);
+        let (mine, rest) = one_core(&sets).unwrap();
+        assert_eq!(mine, [264, 265]);
+        assert_eq!(rest.len(), 9);
+    }
+
+    #[test]
+    fn none_with_two_kinds_of_cores_or_too_few() {
+        let mut sets = six_by_two();
+        sets[0].2 = 1;
+        assert!(one_core(&sets).is_none());
+        assert!(one_core(&six_by_two()[..6]).is_none());
+        assert!(one_core(&[]).is_none());
+        // Cores of one thread each: one of them.
+        let single: Vec<(u32, u8, u8)> = (0..6u32).map(|i| (256 + i, i as u8, 0)).collect();
+        assert_eq!(one_core(&single).unwrap().0, [261]);
+    }
+
+    #[test]
+    fn this_machine_has_its_sets_by_core() {
+        let sets = sets_of_cores();
+        assert_eq!(sets.len(), cpu_sets().len());
+        assert!(!own_core_on() || std::env::var_os("VICTORY_SUBMIT_CORE").is_some());
     }
 }
