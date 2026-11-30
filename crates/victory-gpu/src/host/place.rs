@@ -127,6 +127,126 @@ pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bo
     })
 }
 
+/// Whether fills that read only bytes a copy at its place wrote earlier in
+/// their list read the same bytes in the copy's source instead
+/// (`VICTORY_FILL_FROM_SOURCE=1`; off by default). See [`fills_to_sources`].
+///
+/// Why: at the bar at night 0.2-0.4 submissions a frame (runs v1, n26 of
+/// 30/11) were refused by `card_steps` ("a copy at its place in a list
+/// writes what it reads, …") and waited some 60 ms each for every flight
+/// in the air, 15-19 ms a frame, the submitting thread standing: a constant
+/// buffer of the list read bytes of a copy's destination (+0xd60 of a
+/// destination of 0x11a0 bytes) that flights in the air had written.
+pub(super) fn fills_from_source() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FROM_SOURCE").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: fills made to read a copy's source, and
+/// their bytes ([`fills_to_sources`]).
+pub(super) static MOVED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What [`sources`] sees of a step of a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Seen {
+    /// A copy at its place: destination, source, bytes.
+    Placed(usize, usize, usize),
+    /// A fill: the title memory it reads, bytes.
+    Fill(usize, usize),
+    /// A write of title memory or of its host copy (a copy at submission,
+    /// shaders' writes): address, bytes.
+    Writes(usize, usize),
+    /// Work that may write anything.
+    Any,
+    /// The rest (refreshes, textures, planes, host work).
+    Other,
+}
+
+/// The fills of a list's `steps` that read only bytes a copy at its place
+/// wrote earlier in the list, each with the address of the same bytes in
+/// that copy's source: (place of the fill, address to read instead).
+///
+/// Taken only where the fill finds the same bytes either way: all its bytes
+/// lie in the copy's destination; nothing of the list between the two writes
+/// a byte of the copy's destination or of its source; nothing of the list
+/// ahead of the copy writes its source; no work that may write anything
+/// comes before the fill; source and destination do not overlap. Of two
+/// copies that hold its bytes, the later.
+///
+/// The same bytes: on the CPU (no flight in the air writes source or
+/// destination) [`Placed::prepare`] puts the source's bytes as they are at
+/// the copy's turn into the destination, and the fill read them there at its
+/// turn; nothing wrote either in between. With flights in the air the fill
+/// is a step `card_steps` takes, and reads the source's host copy on the
+/// card behind them, as it read the destination's (the reasons it gives,
+/// "Why that is the value the CPU would have read after the wait", hold for
+/// any bytes it reads).
+pub(super) fn sources(steps: &[Seen]) -> Vec<(usize, usize)> {
+    let meet = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
+    // What the list wrote so far, and the copies whose bytes still stand
+    // (destination, source, bytes).
+    let mut wrote: Vec<(usize, usize)> = Vec::new();
+    let mut standing: Vec<(usize, usize, usize)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        let written = match *step {
+            Seen::Fill(src, len) => {
+                if let Some(&(dst, from, _)) =
+                    standing.iter().rev().find(|&&(dst, _, n)| len > 0 && dst <= src && src + len <= dst + n)
+                {
+                    out.push((i, from + (src - dst)));
+                }
+                continue;
+            }
+            Seen::Placed(dst, _, len) | Seen::Writes(dst, len) => (dst, dst + len),
+            // (It may have written any source: nothing behind it is taken.)
+            Seen::Any => return out,
+            Seen::Other => continue,
+        };
+        standing.retain(|&(dst, src, n)| !meet((dst, dst + n), written) && !meet((src, src + n), written));
+        if let Seen::Placed(dst, src, len) = *step {
+            let (to, from) = ((dst, dst + len), (src, src + len));
+            if len > 0 && !meet(to, from) && !wrote.iter().any(|&w| meet(w, from)) {
+                standing.push((dst, src, len));
+            }
+        }
+        wrote.push(written);
+    }
+    out
+}
+
+/// [`sources`] over the steps of a list as it is closed: the fills found
+/// read the copy's source. A submission with flights in the air that write
+/// the copy's destination then neither waits for them for the fill
+/// ([`read_by`]) nor is refused on the card (the copy at its place no
+/// longer stands in the way of what `card_steps` takes). How many fills,
+/// and their bytes.
+pub(super) fn fills_to_sources(steps: &mut [Step]) -> (u64, u64) {
+    if !steps.iter().any(|s| matches!(s, Step::Placed(_))) {
+        return (0, 0);
+    }
+    let seen: Vec<Seen> = steps
+        .iter()
+        .map(|step| match step {
+            Step::Placed(p) => Seen::Placed(p.dst, p.src, p.len),
+            &Step::Fill(_, src, len, _) => Seen::Fill(src, len),
+            &Step::Copy(dst, _, len) => Seen::Writes(dst, len),
+            &Step::GpuWrite(_, at, len) => Seen::Writes(at, len),
+            Step::Run(_) => Seen::Any,
+            _ => Seen::Other,
+        })
+        .collect();
+    let (mut fills, mut bytes) = (0, 0);
+    for (i, from) in sources(&seen) {
+        if let Step::Fill(_, src, len, _) = &mut steps[i] {
+            *src = from;
+            fills += 1;
+            bytes += *len as u64;
+        }
+    }
+    (fills, bytes)
+}
+
 /// Everything recorded so far is done, and seen, before what follows.
 ///
 /// # Safety
@@ -294,6 +414,55 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{Seen, sources};
+
+    /// A copy of 0x100 bytes from 0x5000 to 0x1000.
+    const COPY: Seen = Seen::Placed(0x1000, 0x5000, 0x100);
+
+    #[test]
+    fn a_fill_of_what_a_copy_wrote_reads_the_copys_source() {
+        let steps = [COPY, Seen::Other, Seen::Fill(0x1020, 0x40), Seen::Fill(0x1000, 0x100)];
+        assert_eq!(sources(&steps), [(2, 0x5020), (3, 0x5000)]);
+    }
+
+    #[test]
+    fn only_a_fill_that_lies_all_in_the_destination_and_behind_the_copy() {
+        let steps = [Seen::Fill(0x1020, 0x40), COPY, Seen::Fill(0x10f0, 0x20), Seen::Fill(0xff0, 0x20), Seen::Fill(0x1040, 0)];
+        assert!(sources(&steps).is_empty());
+    }
+
+    #[test]
+    fn a_write_in_between_of_the_destination_or_the_source_leaves_the_fill() {
+        for write in [Seen::Writes(0x10f8, 4), Seen::Writes(0x50f8, 4), Seen::Placed(0x50f0, 0x9000, 0x20), Seen::Any] {
+            let steps = [COPY, write, Seen::Fill(0x1020, 0x40)];
+            assert!(sources(&steps).is_empty(), "{write:?}");
+        }
+        // Elsewhere it does not matter.
+        let steps = [COPY, Seen::Writes(0x2000, 0x100), Seen::Placed(0x3000, 0x4000, 0x10), Seen::Fill(0x1020, 0x40)];
+        assert_eq!(sources(&steps), [(3, 0x5020)]);
+    }
+
+    #[test]
+    fn a_source_written_ahead_of_the_copy_or_work_that_writes_anything_leaves_it() {
+        let steps = [Seen::Writes(0x5080, 8), COPY, Seen::Fill(0x1020, 0x40)];
+        assert!(sources(&steps).is_empty());
+        let steps = [Seen::Any, COPY, Seen::Fill(0x1020, 0x40)];
+        assert!(sources(&steps).is_empty());
+        // A write of the destination ahead of the copy does not matter.
+        let steps = [Seen::Writes(0x1000, 0x100), COPY, Seen::Fill(0x1020, 0x40)];
+        assert_eq!(sources(&steps), [(2, 0x5020)]);
+    }
+
+    #[test]
+    fn the_later_of_two_copies_and_never_a_copy_onto_its_own_source() {
+        // The second copy writes over part of the first: the first no longer
+        // stands at all, and a fill beyond the second's bytes is left.
+        let steps = [COPY, Seen::Placed(0x1000, 0x7000, 0x80), Seen::Fill(0x1010, 0x10), Seen::Fill(0x1090, 0x10)];
+        assert_eq!(sources(&steps), [(2, 0x7010)]);
+        let steps = [Seen::Placed(0x1000, 0x1040, 0x100), Seen::Fill(0x1000, 0x10)];
+        assert!(sources(&steps).is_empty());
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

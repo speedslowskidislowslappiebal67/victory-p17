@@ -4064,6 +4064,14 @@ fn late_line(frames: f64) {
             t[3],
         );
     }
+    if place::fills_from_source() {
+        let t: Vec<f64> = place::MOVED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "fills that read a copy's source instead of its destination, per frame (VICTORY_FILL_FROM_SOURCE=1): {:.1}, {:.1} KB",
+            t[0],
+            t[1] / 1024.0,
+        );
+    }
     card_steps::log(frames);
     crate::port::log(frames);
     crate::picked::log(frames);
@@ -6746,6 +6754,11 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        if place::fills_from_source() {
+            let (fills, bytes) = place::fills_to_sources(&mut self.deferred().copies);
+            place::MOVED[0].fetch_add(fills, Ordering::Relaxed);
+            place::MOVED[1].fetch_add(bytes, Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
