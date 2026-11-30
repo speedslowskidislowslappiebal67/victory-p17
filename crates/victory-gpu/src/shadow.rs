@@ -101,6 +101,9 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// Of a copy with two sides whose big declared ranges the card compares
+    /// in rounds (`crate::host::card_sparse`): the pieces it owes ([`Sparse`]).
+    sparse: Mutex<Sparse>,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -881,6 +884,360 @@ fn card_piece_of(start: usize, len: usize, span: &CardSpan, i: u32) -> (usize, u
 fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
     let (lo, hi) = piece_at(start, size, piece);
     (lo & !15, hi.next_multiple_of(16))
+}
+
+/// Of a copy in the card's memory whose big declared ranges the card
+/// compares in rounds (`crate::host::card_sparse`), per 64 KiB piece: the
+/// round from which it is owed, that is, left out of a round of a range
+/// declared written that holds it and not compared since (0: not owed); and
+/// the last round in which every round takes it, as it was found written
+/// lately (0: none). A round is one compare in rounds of the copy.
+///
+/// An owed piece may hold shader writes that only the card has. No hash is
+/// stored over it ([`runs_without`]) and a refresh takes into it only the
+/// dwords title memory changed (`Shadow::take`), so the compare that takes
+/// it flags it if anything changed there since its hash was stored, and
+/// what is fetched then is merged as for any piece: those writes reach
+/// title memory late, and none is lost.
+#[derive(Default)]
+pub(crate) struct Sparse {
+    round: u32,
+    owed: Vec<u32>,
+    hot: Vec<u32>,
+}
+
+impl Sparse {
+    /// One round, for a copy of `all` pieces, over pieces `[first, first +
+    /// n)` of a declared range, the rest of the copy in `k` rounds: the runs
+    /// of pieces it compares (first, count), in order; how many pieces are
+    /// owed from it on; how many owed ones it takes. It takes the pieces
+    /// found written lately ([`Sparse::found`]), those of the round's window
+    /// (a `k`th of the copy, each in its turn), and those owed for `k`
+    /// rounds or more, whatever ranges were declared meanwhile; runs `gap`
+    /// pieces apart or closer are one.
+    ///
+    /// `part`: whether the range holds its first and its last piece only in
+    /// part. Such a piece is taken, never left owed, for what is owed is
+    /// whole pieces; and if it is owed already it is left out, as a compare
+    /// that stores its hash would take in writes outside the range, which
+    /// only a range that holds the piece whole merges ([`holds_whole`]).
+    fn pick(&mut self, all: u32, first: u32, n: u32, part: (bool, bool), k: u32, gap: u32) -> (Vec<(u32, u32)>, u32, u32) {
+        let (end, k) = (first + n, k.max(1));
+        let all = all.max(end);
+        if self.owed.len() < all as usize {
+            self.owed.resize(all as usize, 0);
+            self.hot.resize(all as usize, 0);
+        }
+        self.round += 1;
+        let round = self.round;
+        let size = all.div_ceil(k);
+        let window = (round % k) * size..(round % k + 1) * size;
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for p in first..end {
+            let owed = self.owed[p as usize];
+            let take = if (p == first && part.0) || (p + 1 == end && part.1) {
+                owed == 0
+            } else {
+                self.hot[p as usize] >= round || window.contains(&p) || (owed != 0 && round - owed >= k)
+            };
+            if take {
+                match runs.last_mut() {
+                    Some((a, count)) if p <= *a + *count + gap => *count = p + 1 - *a,
+                    _ => runs.push((p, 1)),
+                }
+            }
+        }
+        let (mut left, mut late, mut at) = (0, 0, first);
+        for &(a, count) in &runs {
+            left += owe(&mut self.owed[at as usize..a as usize], round);
+            for owed in &mut self.owed[a as usize..(a + count) as usize] {
+                late += u32::from(*owed != 0);
+                *owed = 0;
+            }
+            at = a + count;
+        }
+        left += owe(&mut self.owed[at as usize..end as usize], round);
+        (runs, left, late)
+    }
+
+    /// Every piece of `[first, first + n)` is compared, or fetched: none of
+    /// them is owed any more. How many were.
+    fn taken(&mut self, first: u32, n: u32) -> u32 {
+        let (first, end) = (first as usize, ((first + n) as usize).min(self.owed.len()));
+        let mut late = 0;
+        for owed in self.owed.get_mut(first..end).into_iter().flatten() {
+            late += u32::from(*owed != 0);
+            *owed = 0;
+        }
+        late
+    }
+
+    /// A round found piece `piece` written: every round takes it for
+    /// `rounds` rounds more.
+    fn found(&mut self, piece: u32, rounds: u32) {
+        let until = self.round.saturating_add(rounds);
+        if let Some(hot) = self.hot.get_mut(piece as usize) {
+            *hot = until;
+        }
+    }
+
+    /// Whether piece `piece` is owed.
+    fn owes(&self, piece: usize) -> bool {
+        self.owed.get(piece).is_some_and(|&round| round != 0)
+    }
+}
+
+/// Whether a declared range `span` of a copy of `len` bytes of memory from
+/// `start` on holds piece `piece` whole: no byte of the piece in the copy
+/// lies outside the range. What a compare finds in a piece is merged only
+/// within the range ([`Shadow::card_piece`]), so only such a range may pay
+/// what a piece owes ([`Sparse`]).
+fn holds_whole(start: usize, len: usize, span: &CardSpan, piece: u32) -> bool {
+    let (lo, hi) = piece_at(start, len, piece as usize);
+    lo >= span.from as usize && hi <= span.to as usize
+}
+
+/// The pieces of `owed` not owed yet are owed from `round` on; how many.
+fn owe(owed: &mut [u32], round: u32) -> u32 {
+    let mut left = 0;
+    for from in owed.iter_mut().filter(|from| **from == 0) {
+        *from = round;
+        left += 1;
+    }
+    left
+}
+
+/// Runs apart by this many pieces or fewer are compared as one
+/// ([`Sparse::pick`]): a pass costs the card about what a piece does
+/// (`crate::host`'s `rehash_runs`), and the CPU that records it more.
+const SPARSE_GAP: u32 = 4;
+
+/// Since the last frame-rate line, of compares in rounds
+/// (`crate::host::card_sparse`): the rounds; the pieces of their ranges;
+/// those compared; those owed from then on; owed pieces compared, in rounds
+/// or whole; bytes of title memory refreshed in owed pieces.
+pub(crate) static SPARSE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `runs` of pieces to hash again (`Host::card_before`) without the pieces
+/// `owed` says are owed ([`Sparse`]): a hash stored over one would take in
+/// shader writes the card has not given back yet, and the compare that
+/// takes the piece would not find them. The runs are cut around them;
+/// every other piece stays, once.
+fn runs_without(runs: Vec<CardSpan>, owed: impl Fn(u32) -> bool) -> Vec<CardSpan> {
+    let mut out = Vec::with_capacity(runs.len());
+    for run in runs {
+        let end = run.first + run.pieces;
+        let mut from = None;
+        for piece in run.first..=end {
+            match (from, piece < end && !owed(piece)) {
+                (None, true) => from = Some(piece),
+                (Some(first), false) => {
+                    out.push(CardSpan { first, pieces: piece - first, ..run });
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Offsets `[from, to)` (`from < to`) of a copy of `len` bytes of memory
+/// from `start` on, in runs in owed pieces (`true`) and not, in order, cut
+/// where pieces meet; `owes` says which pieces are owed.
+fn owed_parts(start: usize, len: usize, from: usize, to: usize, owes: impl Fn(usize) -> bool) -> Vec<(usize, usize, bool)> {
+    let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+    for piece in pieces_of(start, from, to) {
+        let (lo, hi) = piece_at(start, len, piece);
+        let (lo, hi, owed) = (lo.max(from), hi.min(to), owes(piece));
+        match parts.last_mut() {
+            Some(last) if last.2 == owed => last.1 = hi,
+            _ => parts.push((lo, hi, owed)),
+        }
+    }
+    parts
+}
+
+#[cfg(test)]
+mod sparse_tests {
+    use super::{CardSpan, PIECE, Sparse, card_span_of, holds_whole, owed_parts, runs_without};
+
+    /// A range that holds its end pieces whole.
+    const WHOLE: (bool, bool) = (false, false);
+
+    /// The pieces runs hold, in order.
+    fn pieces(runs: &[(u32, u32)]) -> Vec<u32> {
+        runs.iter().flat_map(|&(a, n)| a..a + n).collect()
+    }
+
+    /// Declared whole in every round, a copy has each piece compared within
+    /// `k` rounds of the last time, and a round compares a `k`th of it.
+    #[test]
+    fn rounds_take_every_piece_within_k() {
+        let (all, k) = (2784, 8);
+        let mut sparse = Sparse::default();
+        let mut last = vec![0u32; all as usize];
+        for round in 1..=64u32 {
+            let (runs, _, _) = sparse.pick(all, 0, all, WHOLE, k, 0);
+            let taken = pieces(&runs);
+            assert!(taken.len() as u32 <= all.div_ceil(k), "round {round}: {} pieces", taken.len());
+            for &p in &taken {
+                last[p as usize] = round;
+            }
+            for (p, &at) in last.iter().enumerate() {
+                assert!(round < k || round - at < k, "piece {p} last compared in round {at}, now {round}");
+            }
+        }
+    }
+
+    /// A piece found written is taken in every round for as many rounds as
+    /// asked, then in its turn again.
+    #[test]
+    fn pieces_found_written_are_taken_every_round_for_a_while() {
+        let (all, k) = (1024, 4);
+        let mut sparse = Sparse::default();
+        sparse.pick(all, 0, all, WHOLE, k, 0);
+        sparse.found(700, 10);
+        for round in 2..=11 {
+            let (runs, _, _) = sparse.pick(all, 0, all, WHOLE, k, 0);
+            assert!(pieces(&runs).contains(&700), "round {round}");
+        }
+        // Then only in its turn: the window of round 14 is 512..768.
+        let taken: Vec<bool> = (12..=15).map(|_| pieces(&sparse.pick(all, 0, all, WHOLE, k, 0).0).contains(&700)).collect();
+        assert_eq!(taken, [false, false, true, false]);
+    }
+
+    /// A piece left out is taken once it is owed for `k` rounds, even where
+    /// the ranges declared since never held it in a round's window.
+    #[test]
+    fn pieces_owed_k_rounds_are_taken_whatever_the_window() {
+        let (all, k) = (2048, 4);
+        let mut sparse = Sparse::default();
+        // Round 1, window 512..1024, over the whole copy.
+        let (runs, left, late) = sparse.pick(all, 0, all, WHOLE, k, 0);
+        assert_eq!((runs, left, late), (vec![(512, 512)], 2048 - 512, 0));
+        // Rounds 2 and 3 over 0..256, their windows elsewhere: still owed.
+        for _ in 2..=3 {
+            let (runs, left, late) = sparse.pick(all, 0, 256, WHOLE, k, 0);
+            assert_eq!((runs, left, late), (vec![], 0, 0));
+        }
+        // Round 4 over 1536..2048, window 0..512: owed for 3 rounds only.
+        assert!(sparse.pick(all, 1536, 512, WHOLE, k, 0).0.is_empty());
+        // Round 5 over 0..256: owed for 4 rounds, taken.
+        let (runs, left, late) = sparse.pick(all, 0, 256, WHOLE, k, 0);
+        assert_eq!((runs, left, late), (vec![(0, 256)], 0, 256));
+        assert!((0..256).all(|p| !sparse.owes(p)));
+        assert!((1536..2048).all(|p| sparse.owes(p)));
+    }
+
+    /// Runs apart by `gap` pieces or fewer are one, and what they hold is
+    /// not owed: a piece compared is a piece paid.
+    #[test]
+    fn runs_close_together_are_one() {
+        let mut sparse = Sparse::default();
+        sparse.pick(4096, 0, 4096, WHOLE, 4, 0);
+        sparse.found(10, 8);
+        sparse.found(12, 8);
+        sparse.found(20, 8);
+        // Round 2, window 2048..3072; all of these were left out in round 1.
+        let (runs, _, late) = sparse.pick(4096, 0, 4096, WHOLE, 4, 2);
+        assert_eq!(runs, [(10, 3), (20, 1), (2048, 1024)]);
+        assert_eq!(late, 3 + 1 + 1024);
+        assert!(!sparse.owes(11) && sparse.owes(13));
+    }
+
+    /// A range compared whole leaves none of its pieces owed.
+    #[test]
+    fn a_whole_compare_pays_what_was_owed() {
+        let mut sparse = Sparse::default();
+        sparse.pick(2048, 0, 2048, WHOLE, 4, 0);
+        assert_eq!(sparse.taken(0, 100), 100);
+        assert!((0..100).all(|p| !sparse.owes(p)) && sparse.owes(100));
+        assert_eq!(sparse.taken(0, 100), 0);
+        // Past the copy's pieces: nothing.
+        assert_eq!(sparse.taken(5000, 10), 0);
+    }
+
+    /// The pieces a range holds only in part, its ends, are never left owed
+    /// for it, and are left out while they are owed: only a range that
+    /// holds them whole pays them.
+    #[test]
+    fn pieces_held_in_part_are_never_left_owed() {
+        let (all, k) = (4096, 4);
+        let mut sparse = Sparse::default();
+        // Round 1 over pieces 0..2048, held whole; window 1024..2048.
+        sparse.pick(all, 0, 2048, WHOLE, k, 0);
+        assert!(sparse.owes(500) && !sparse.owes(1500));
+        // Round 2 over 500..3000, its ends held in part; window 2048..3072.
+        // Piece 500 is owed: left out, still owed. Piece 2999 is not: taken.
+        let (runs, _, _) = sparse.pick(all, 500, 2500, (true, true), k, 0);
+        assert_eq!(runs, [(2048, 952)]);
+        assert!(sparse.owes(500) && !sparse.owes(2999) && sparse.owes(1500));
+        for _ in 3..=5 {
+            sparse.pick(all, 500, 2500, (true, true), k, 0);
+        }
+        // Piece 500 waits for a range that holds it whole, however long it
+        // is owed; the others are taken in their turn (1024..2048 in round 5).
+        assert!(sparse.owes(500) && !sparse.owes(1500));
+        // Such a range pays it.
+        assert_eq!(sparse.taken(500, 1), 1);
+    }
+
+    /// A range holds a piece whole when no byte of the piece in the copy
+    /// lies outside it: the whole copy holds its first and last pieces
+    /// whole, however the copy lies in pieces.
+    #[test]
+    fn ranges_hold_pieces_whole_or_in_part() {
+        let (start, len) = (0x1000_0300, 10 * PIECE);
+        let whole = card_span_of(start, 0, len);
+        assert!((whole.first..whole.first + whole.pieces).all(|p| holds_whole(start, len, &whole, p)));
+        let part = card_span_of(start, PIECE, 5 * PIECE);
+        let held: Vec<bool> = (part.first..part.first + part.pieces).map(|p| holds_whole(start, len, &part, p)).collect();
+        assert_eq!(held, [false, true, true, true, false]);
+    }
+
+    /// No owed piece is hashed again; every other piece of the runs is,
+    /// once.
+    #[test]
+    fn hashing_again_leaves_out_owed_pieces_only() {
+        let run = |first: u32, pieces: u32| CardSpan {
+            from: first * PIECE as u32,
+            to: (first + pieces) * PIECE as u32,
+            first,
+            pieces,
+            skew: 3,
+        };
+        let runs = vec![run(0, 10), run(20, 1), run(30, 5)];
+        let owed = |p: u32| p % 3 == 0 || p == 20 || p == 34;
+        let out = runs_without(runs.clone(), owed);
+        let held: Vec<u32> = out.iter().flat_map(|r| r.first..r.first + r.pieces).collect();
+        let want: Vec<u32> = runs.iter().flat_map(|r| r.first..r.first + r.pieces).filter(|&p| !owed(p)).collect();
+        assert_eq!(held, want);
+        assert!(out.iter().all(|r| r.pieces > 0 && r.skew == 3));
+        // Nothing owed: the runs as they were.
+        assert_eq!(runs_without(runs.clone(), |_| false), runs);
+    }
+
+    /// A refresh's parts cover its range, in order, each in owed pieces or
+    /// not, cut where pieces meet (at multiples of 64 KiB of title memory).
+    #[test]
+    fn refresh_parts_cover_the_range_cut_at_owed_pieces() {
+        let (start, len) = (0x1000_0300, 10 * PIECE);
+        let owes = |p: usize| p == 2 || p == 3 || p == 7;
+        let (from, to) = (PIECE + 5, 8 * PIECE + 9);
+        let parts = owed_parts(start, len, from, to, owes);
+        let cut = |p: usize| (start / PIECE + p) * PIECE - start;
+        assert_eq!(
+            parts,
+            [(from, cut(2), false), (cut(2), cut(4), true), (cut(4), cut(7), false), (cut(7), cut(8), true), (cut(8), to, false)]
+        );
+        for pair in parts.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+            assert_ne!(pair[0].2, pair[1].2);
+        }
+        // No piece owed: one part.
+        assert_eq!(owed_parts(start, len, from, to, |_| false), [(from, to, false)]);
+    }
 }
 
 #[cfg(test)]
@@ -3303,6 +3660,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            sparse: Mutex::default(),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
@@ -4136,8 +4494,11 @@ impl Shadow {
         // Kept on the card (`VICTORY_KEEP_ON_CARD_LEN`): what shaders wrote is
         // not in title memory, and a whole copy would put old bytes over it.
         // Title memory is compared with the CPU's side instead: only the
-        // dwords the title changed go up.
-        if self.card.is_some() && self.changes_only.load(Ordering::Relaxed) && keep_on_card(self.len) {
+        // dwords the title changed go up. So too in pieces whose shader
+        // writes are owed ([`Shadow::take`]).
+        if (self.card.is_some() && self.changes_only.load(Ordering::Relaxed) && keep_on_card(self.len))
+            || self.card_owed_parts(from, to).is_some()
+        {
             return self.take_all(vec![(from, to, true)]);
         }
         #[cfg(feature = "diagnostics")]
@@ -4388,17 +4749,36 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        // Pieces whose shader writes the card holds and title memory does
+        // not yet ([`Shadow::card_owed_parts`]): only the dwords the title
+        // changed go up there, as under a flight's writes; a whole page from
+        // title memory would go over those writes.
+        if let Some(parts) = self.card_owed_parts(from, to) {
+            for (a, b, owed) in parts {
+                if owed {
+                    SPARSE[5].fetch_add((b - a) as u64, Ordering::Relaxed);
+                }
+                self.take_part(a, b, known, owed);
+            }
+            return to - from;
+        }
+        self.take_part(from, to, known, false)
+    }
+
+    /// [`Shadow::take`] of `[from, to)`; `changed`: only the dwords title
+    /// memory changed go into the copy, whatever the switches say.
+    fn take_part(&self, from: usize, to: usize, known: bool, changed: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+        let Some(card) = self.card.as_ref().filter(|_| changed || self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
             return self.copy(from, to);
         };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        let whole = !changed && !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -4629,6 +5009,118 @@ impl Shadow {
         } else {
             size
         }
+    }
+
+    /// Whether the card may compare this copy's big declared ranges in
+    /// rounds ([`Sparse`]): a title buffer's copy, not a window. A window
+    /// is let go once idle ([`let_go_idle`]), and one let go while it owes
+    /// pieces would take their shader writes with it.
+    pub(crate) fn card_sparse_may(&self) -> bool {
+        !self.window
+    }
+
+    /// Of a copy in the card's memory, a round of the compare of declared
+    /// range `span`, the rest of the copy in `k` rounds
+    /// (`crate::host::card_sparse`): the parts of it compared
+    /// ([`Sparse::pick`]). Its other pieces are owed from now on.
+    pub(crate) fn card_sparse_pick(&self, span: &CardSpan, k: u32) -> Vec<CardSpan> {
+        let (start, len) = (self.start as usize, self.len as usize);
+        let all = pieces_of(start, 0, len.max(1)).len() as u32;
+        let last = span.first + span.pieces - 1;
+        let part = (!holds_whole(start, len, span, span.first), !holds_whole(start, len, span, last));
+        let mut sparse = self.sparse.lock().unwrap_or_else(|e| e.into_inner());
+        if sparse.owed.is_empty() {
+            tracing::info!(
+                start = format_args!("{:#x}", self.start),
+                len = self.len,
+                pieces = all,
+                "the card compares this copy's ranges of 64 MiB or more in rounds: the pieces found written lately each \
+                 time, the others in turn, all of them in {k} rounds (VICTORY_CARD_SPARSE)"
+            );
+        }
+        let (runs, owed, late) = sparse.pick(all, span.first, span.pieces, part, k, SPARSE_GAP);
+        drop(sparse);
+        let compared: u32 = runs.iter().map(|r| r.1).sum();
+        for (i, n) in [1, u64::from(span.pieces), u64::from(compared), u64::from(owed), u64::from(late)].into_iter().enumerate() {
+            SPARSE[i].fetch_add(n, Ordering::Relaxed);
+        }
+        runs.into_iter()
+            .map(|(first, n)| {
+                let lo = piece_at(start, len, first as usize).0.max(span.from as usize);
+                let hi = piece_at(start, len, (first + n - 1) as usize).1.min(span.to as usize);
+                card_span_of(start, lo, hi)
+            })
+            .collect()
+    }
+
+    /// Of a copy in the card's memory: declared range `span` is compared, or
+    /// fetched, whole ([`Sparse`]). The pieces it holds whole owe nothing
+    /// any more. A piece it holds in part stays owed, and with `stores` (a
+    /// compare that stores the hashes it makes) it is left out: its hash
+    /// would take in shader writes outside the range, which only a range
+    /// that holds the piece whole merges ([`holds_whole`]). The parts of
+    /// `span` to compare.
+    pub(crate) fn card_sparse_whole(&self, span: &CardSpan, stores: bool) -> Vec<CardSpan> {
+        let (start, len) = (self.start as usize, self.len as usize);
+        let mut sparse = self.sparse.lock().unwrap_or_else(|e| e.into_inner());
+        if sparse.owed.is_empty() || span.pieces == 0 {
+            return vec![*span];
+        }
+        let (first, last) = (span.first, span.first + span.pieces - 1);
+        let whole = |piece: u32| holds_whole(start, len, span, piece);
+        let (lo, hi) = (first + u32::from(!whole(first)), last + u32::from(whole(last)));
+        if lo < hi {
+            let late = sparse.taken(lo, hi - lo);
+            SPARSE[4].fetch_add(u64::from(late), Ordering::Relaxed);
+        }
+        if !stores {
+            return vec![*span];
+        }
+        let cut = |piece: u32| !whole(piece) && sparse.owes(piece as usize);
+        let from = if cut(first) { piece_at(start, len, first as usize).1 } else { span.from as usize };
+        let to = if cut(last) { piece_at(start, len, last as usize).0 } else { span.to as usize };
+        if from < to { vec![card_span_of(start, from, to)] } else { Vec::new() }
+    }
+
+    /// A round of the compare found `pieces` written: they are taken in
+    /// every round for `rounds` rounds more.
+    pub(crate) fn card_sparse_found(&self, pieces: impl Iterator<Item = u32>, rounds: u32) {
+        let mut sparse = self.sparse.lock().unwrap_or_else(|e| e.into_inner());
+        for piece in pieces {
+            sparse.found(piece, rounds);
+        }
+    }
+
+    /// `runs` of pieces to hash again, without the pieces whose shader
+    /// writes are owed ([`runs_without`]).
+    pub(crate) fn card_unowed(&self, runs: Vec<CardSpan>) -> Vec<CardSpan> {
+        let sparse = self.sparse.lock().unwrap_or_else(|e| e.into_inner());
+        if sparse.owed.is_empty() {
+            return runs;
+        }
+        runs_without(runs, |piece| sparse.owes(piece as usize))
+    }
+
+    /// Of title memory `[from, to)`, if a piece of it is owed ([`Sparse`]):
+    /// its runs in owed pieces (`true`) and the others, in order, cut where
+    /// pieces meet. There the card holds shader writes that title memory
+    /// and the CPU's side do not have yet.
+    fn card_owed_parts(&self, from: usize, to: usize) -> Option<Vec<(usize, usize, bool)>> {
+        if self.card.is_none() || from >= to || crate::host::card_sparse() < 2 {
+            return None;
+        }
+        let (a, b) = self.inside(from, to - from);
+        let sparse = self.sparse.lock().unwrap_or_else(|e| e.into_inner());
+        if a >= b || sparse.owed.is_empty() {
+            return None;
+        }
+        let parts = owed_parts(self.start as usize, self.len as usize, a, b, |piece| sparse.owes(piece));
+        drop(sparse);
+        if !parts.iter().any(|part| part.2) {
+            return None;
+        }
+        let start = self.start as usize;
+        Some(parts.into_iter().map(|(a, b, owed)| (start + a, start + b, owed)).collect())
     }
 
     /// The walls trace (`crate::host::walls_trace`): a piece of `fetched`

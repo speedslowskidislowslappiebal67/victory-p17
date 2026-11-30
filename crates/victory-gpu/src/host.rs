@@ -2439,6 +2439,79 @@ fn wide_merge() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
 }
 
+/// How many rounds the compare after a flown submission takes to go over a
+/// range of 64 MiB or more declared written (`VICTORY_CARD_SPARSE=K`, K from
+/// 2 to 64; 0, off, by default: an experiment). Each round compares part of
+/// it, and the card hashes less.
+///
+/// The world declares its 174 MB heap written whole (root views and the
+/// skinning's view of the heap have no size): at the night bar some 11
+/// compares of it a frame, 30,700 of the 31,500 pieces of 64 KiB hashed,
+/// of which about one in a hundred differs.
+///
+/// With the switch a round of such a range of a title buffer's copy takes
+/// the pieces found written in the last `8 * K` rounds of the copy, a
+/// `K`th of the copy in turn, and the pieces owed for `K` rounds or more
+/// ([`crate::shadow::Sparse`]). A piece left out is owed until a compare
+/// of a range that holds it whole takes it: no hash is stored over it
+/// meanwhile, so that compare finds every shader write since, and a
+/// refresh sends up there only the dwords title memory changed, so nothing
+/// goes over such a write on the card. What shaders wrote there reaches
+/// title memory later, at most `K` rounds of the copy later as long as the
+/// title declares the range, but it does reach it.
+///
+/// What it risks, while a piece is owed: the title's CPU, and our steps
+/// that read title memory, see its bytes from before, even after the
+/// flight's fence (the points of [`late`] know only flights in the air), and
+/// a queue's wait for a value a shader wrote there waits for a round that
+/// takes the piece. A title write there is settled by value, as under a
+/// flight's writes ([`late_exact`]): a word the title writes again with
+/// the value it had stays the shader's, and so does one the title writes
+/// after the refresh ahead of the round that takes the piece, if that
+/// round lands before the next refresh. The title releasing the buffer
+/// meanwhile drops what it owed with it.
+pub(crate) fn card_sparse() -> u32 {
+    static K: OnceLock<u32> = OnceLock::new();
+    *K.get_or_init(|| sparse_rounds(std::env::var("VICTORY_CARD_SPARSE").ok().as_deref()))
+}
+
+/// [`card_sparse`]'s K from the switch's value (0: off). Pure, for testing.
+fn sparse_rounds(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|k| (2..=64).contains(k)).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[test]
+fn card_sparse_rounds_from_the_switch() {
+    assert_eq!(sparse_rounds(None), 0);
+    assert_eq!(sparse_rounds(Some("")), 0);
+    assert_eq!(sparse_rounds(Some("8")), 8);
+    assert_eq!(sparse_rounds(Some(" 4 ")), 4);
+    // Off: 1 (every round would take everything), past 64, not a number.
+    for off in ["0", "1", "65", "x", "-8"] {
+        assert_eq!(sparse_rounds(Some(off)), 0);
+    }
+}
+
+/// [`card_sparse`] takes ranges of this many pieces or more (64 MiB).
+const SPARSE_PIECES: u32 = 1024;
+
+/// [`card_sparse`]'s line, per frame since the last frame-rate line.
+fn card_sparse_line(frames: f64) {
+    let [rounds, declared, compared, owed, late, refreshed] =
+        [0, 1, 2, 3, 4, 5].map(|i| crate::shadow::SPARSE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if rounds > 0.0 {
+        tracing::info!(
+            "compares in rounds of ranges of 64 MiB or more per frame (VICTORY_CARD_SPARSE={}): {rounds:.1} rounds, of \
+             their {declared:.0} pieces {compared:.0} compared and {owed:.0} owed from then on; {late:.0} owed pieces \
+             compared (what shaders wrote there lands late); {:.2} MB refreshed in owed pieces (only the dwords that \
+             changed go up)",
+            card_sparse(),
+            refreshed / 1e6
+        );
+    }
+}
+
 /// One declared range of a copy in the card's memory, in a submission.
 struct CardRange {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
@@ -2452,6 +2525,8 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// What a round of a bigger declared range takes of it ([`card_sparse`]).
+    sparse: bool,
 }
 
 impl CardPlan {
@@ -2463,6 +2538,15 @@ impl CardPlan {
             if let Some(p) = changed {
                 crate::picked::found(&r.shadow, r.shadow.card_piece(&r.span, p).0);
             }
+        }
+    }
+
+    /// [`card_sparse`]: the pieces its rounds found written are taken in
+    /// every round for a while.
+    fn sparse_found(&self, differs: &[u32]) {
+        for r in self.ranges.iter().filter(|r| r.sparse && r.compared) {
+            let found = (0..r.span.pieces).filter(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+            r.shadow.card_sparse_found(found.map(|p| r.span.first + p), 8 * card_sparse());
         }
     }
 }
@@ -4704,6 +4788,10 @@ impl Host {
                         };
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        // Not the pieces whose shader writes are owed
+                        // (`card_sparse`): their hashes stay those from
+                        // before, for the compare that takes them.
+                        let runs = if card_sparse() > 1 { shadow.card_unowed(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
@@ -4748,17 +4836,32 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                // A range of 64 MiB or more, flown (`card_sparse`): a round
+                // of it, the pieces found written lately and others in turn.
+                let sparse = flown && twin && card_sparse() > 1 && span.pieces >= SPARSE_PIECES && shadow.card_sparse_may();
+                let parts = if sparse {
+                    shadow.card_sparse_pick(&span, card_sparse())
+                } else if card_sparse() > 1 {
+                    // Compared or fetched whole: what its pieces owed is
+                    // paid, but for an end it holds in part.
+                    shadow.card_sparse_whole(&span, flown)
+                } else {
+                    vec![span]
+                };
+                for span in parts {
+                    let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (from, to),
+                        span,
+                        at,
+                        compared,
+                        picked: false,
+                        sparse,
+                    });
+                    if compared {
+                        at += span.pieces;
+                    }
                 }
             }
         }
@@ -4775,6 +4878,7 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    sparse: false,
                 });
                 at += span.pieces;
             }
@@ -4948,6 +5052,7 @@ impl Host {
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                plan.sparse_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -9530,6 +9635,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        card_sparse_line(frames);
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
