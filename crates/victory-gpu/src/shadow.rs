@@ -2185,6 +2185,39 @@ fn wc_no_back_min() -> u64 {
     })
 }
 
+/// Lengths (bytes, decimal, comma-separated) of title buffers whose copy in
+/// the card's memory keeps what shaders write (`VICTORY_KEEP_ON_CARD_LEN`,
+/// empty by default): buffers only shaders read and write, such as FSR4's
+/// 21045760-byte one without DLSS, which went up whole and came back whole
+/// every frame (31 ms a frame of copy-back at the night bar, run n1 of
+/// 2026-11-29; logs\analyse_perf). Nothing written there is snapshotted,
+/// compared, fetched or put into title memory; a refresh compares title
+/// memory with the CPU's side and sends up only the dwords the title changed.
+///
+/// What it risks: the title's CPU reading such a buffer reads old bytes; a
+/// value the title writes again that the CPU's side already holds does not
+/// go up (as with `send_changed`); another host copy of the same bytes does
+/// not see what shaders wrote.
+fn keep_on_card(len: u64) -> bool {
+    static LENS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    LENS.get_or_init(|| parse_lens(std::env::var("VICTORY_KEEP_ON_CARD_LEN").ok().as_deref())).contains(&len)
+}
+
+/// [`keep_on_card`]'s list from the switch's value. Pure, for testing.
+fn parse_lens(value: Option<&str>) -> Vec<u64> {
+    value.unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).filter(|&n| n > 0).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn keep_on_card_lens_from_the_switch() {
+    assert!(parse_lens(None).is_empty());
+    assert!(parse_lens(Some("")).is_empty());
+    assert_eq!(parse_lens(Some("21045760")), vec![21045760]);
+    // Spaces are fine; what is not a length, and 0, are left out.
+    assert_eq!(parse_lens(Some(" 21045760, 819200 ,x,0,-8")), vec![21045760, 819200]);
+}
+
 /// Bytes shaders were declared to write in write-combined copies and that
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
@@ -3289,6 +3322,21 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // A buffer only shaders read and write (`VICTORY_KEEP_ON_CARD_LEN`):
+        // what they write stays on the card, and from here on a refresh sends
+        // up only the dwords the title changes (`update_free`).
+        if self.card.is_some() && !self.window && keep_on_card(self.len) {
+            if !self.changes_only.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    start = format_args!("{:#x}", self.start),
+                    len = self.len,
+                    "what shaders write in this copy stays on the card (VICTORY_KEEP_ON_CARD_LEN)"
+                );
+            }
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -4072,6 +4120,13 @@ impl Shadow {
                 return copied;
             }
             self.watched.store(NOT_WATCHED, Ordering::Relaxed);
+        }
+        // Kept on the card (`VICTORY_KEEP_ON_CARD_LEN`): what shaders wrote is
+        // not in title memory, and a whole copy would put old bytes over it.
+        // Title memory is compared with the CPU's side instead: only the
+        // dwords the title changed go up.
+        if self.card.is_some() && self.changes_only.load(Ordering::Relaxed) && keep_on_card(self.len) {
+            return self.take_all(vec![(from, to, true)]);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
