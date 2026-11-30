@@ -434,6 +434,60 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// A processor group and a mask of its processors (`GROUP_AFFINITY`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub struct GroupAffinity {
+    mask: usize,
+    group: u16,
+    reserved: [u16; 3],
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "SetThreadGroupAffinity"]
+    fn host_set_thread_group_affinity(thread: *mut c_void, affinity: *const GroupAffinity, previous: *mut GroupAffinity) -> i32;
+    #[link_name = "GetThreadGroupAffinity"]
+    fn host_get_thread_group_affinity(thread: *mut c_void, affinity: *mut GroupAffinity) -> i32;
+}
+
+/// The title's thread affinities. Its masks are made for the console's
+/// processors, not this PC's: the first 64 calls are written down with what
+/// the system answered, and with `VICTORY_TITLE_AFFINITY=0` none is applied
+/// (the call says it was done and gives the affinity the thread has), so that
+/// the system spreads the title's threads over every processor.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GroupAffinity,
+    previous: *mut GroupAffinity,
+) -> i32 {
+    static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static FREE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let free = *FREE.get_or_init(|| std::env::var_os("VICTORY_TITLE_AFFINITY").is_some_and(|v| v == "0"));
+    // SAFETY: the title passes a thread handle and the pointers the API takes.
+    let asked = (!affinity.is_null()).then(|| unsafe { *affinity });
+    let done = if free {
+        // SAFETY: as above.
+        if previous.is_null() { 1 } else { unsafe { host_get_thread_group_affinity(thread, previous) } }
+    } else {
+        // SAFETY: as above.
+        unsafe { host_set_thread_group_affinity(thread, affinity, previous) }
+    };
+    let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 64 {
+        tracing::info!(
+            n,
+            mask = %format!("{:#x}", asked.map_or(0, |a| a.mask)),
+            group = asked.map_or(0, |a| a.group),
+            done,
+            applied = !free,
+            "the title's SetThreadGroupAffinity (VICTORY_TITLE_AFFINITY=0: not applied)"
+        );
+    }
+    done
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +496,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +524,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -682,6 +738,33 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's thread affinities come to us from either name of the
+    /// call; the rest of their API set is still the system's.
+    #[test]
+    fn thread_group_affinity_is_ours_and_only_it() {
+        let set = "api-ms-win-core-processtopology-l1-2-0.dll";
+        assert!(crate::registry::lookup(set, "SetThreadGroupAffinity").is_some());
+        assert!(crate::registry::lookup("kernel32.dll", "SetThreadGroupAffinity").is_some());
+        assert!(crate::registry::lookup(set, "GetThreadGroupAffinity").is_none());
+        assert!(crate::registry::lookup(set, "GetProcessGroupAffinity").is_none());
+        // Applied as asked (the switch is not set in tests): this thread's own
+        // affinity given back to it, and the one it had in `previous`.
+        std::thread::spawn(|| {
+            use windows_sys::Win32::System::Threading::GetCurrentThread;
+            // SAFETY: plain calls on this thread, with live pointers.
+            let thread = unsafe { GetCurrentThread() };
+            let mut now = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+            // SAFETY: as above.
+            assert_eq!(unsafe { host_get_thread_group_affinity(thread, &mut now) }, 1);
+            assert_ne!(now.mask, 0);
+            let mut previous = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+            assert_eq!(SetThreadGroupAffinity(thread, &now, &mut previous), 1);
+            assert_eq!((previous.mask, previous.group), (now.mask, now.group));
+        })
+        .join()
+        .unwrap();
+    }
 
     /// The title's idle and lowest threads run below normal; the others as
     /// it sets them.
